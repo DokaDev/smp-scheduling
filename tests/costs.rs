@@ -15,7 +15,10 @@ use smp_locks::mcs::Mcs;
 use smp_locks::memory::{Memory, Real, RealPlain, Word};
 use smp_locks::ticket::Ticket;
 use smp_scheduling::waiters::Waiters;
-use smp_scheduling::way::{OneQueue, Way};
+use smp_scheduling::way::{
+    EveningOut, Fixed, Halted, LockHeld, OneQueue, PassedOver, Queues, TAKES, Takes, Taking,
+    WaitedFor, Way, Woken,
+};
 use smp_scheduling::{Here, Next, Scheduler, Why};
 
 thread_local! {
@@ -88,6 +91,27 @@ impl Word for Counted {
 const CPUS: usize = 2;
 const TASKS: usize = 4;
 
+/// With a turn of 1. Before that no CPU compares its queue with the others.
+const TIME_TO_COMPARE: usize = 4;
+
+/// Like `Taking`, but all that have halted stand in one word.
+struct OneWord;
+
+impl Way for OneWord {
+    const QUEUES: Queues = Queues::Each;
+    const TAKES: Option<Takes> = Some(TAKES);
+    const HALTED: Halted = Halted::OneWord;
+}
+
+/// Like `Taking`, but a woken task goes to a CPU that has halted.
+struct ToHalted;
+
+impl Way for ToHalted {
+    const QUEUES: Queues = Queues::Each;
+    const TAKES: Option<Takes> = Some(TAKES);
+    const WOKEN: Woken = Woken::ToHalted;
+}
+
 /// CPU 0 runs task 0, the others are free, CPU 1 has halted.
 struct Set<L: Lock<Counting>, W: Way> {
     scheduler: Box<Scheduler<Counting, L, W, CPUS, TASKS>>,
@@ -104,6 +128,7 @@ impl<L: Lock<Counting>, W: Way> Set<L, W> {
             waiters: Box::new(Waiters::NEW),
             way: PhantomData,
         };
+        set.scheduler.set_turn(1);
         let here = set.on(0);
         set.more(0);
         assert_eq!(here.next(Why::Idle, 0), Next::Run(0));
@@ -170,7 +195,9 @@ fn costs<L: Lock<Counting>, W: Way>() -> [usize; ROWS.len()] {
         {
             let set = asleep();
             assert!(set.on(1).about_to_halt());
-            count(|| assert_eq!(set.on(0).wake(0).next(), Some(1)))
+            // Otherwise the task waits in the queue of CPU 0, and CPU 1 is not told.
+            let told = matches!(W::QUEUES, Queues::One) || W::TAKES.is_some();
+            count(|| assert_eq!(set.on(0).wake(0).next(), told.then_some(1)))
         },
         {
             let set = set();
@@ -191,6 +218,21 @@ fn costs<L: Lock<Counting>, W: Way>() -> [usize; ROWS.len()] {
         },
         {
             let set = set();
+            set.more(1);
+            let here = set.on(1);
+            count(|| {
+                let gets = here.next(Why::Idle, TIME_TO_COMPARE);
+                let moves = W::TAKES.is_some() || W::EVENS.is_some();
+                if matches!(W::QUEUES, Queues::One) || moves {
+                    assert_eq!(gets, Next::Run(1));
+                    assert!(here.left().is_empty());
+                } else {
+                    assert_eq!(gets, Next::Same);
+                }
+            })
+        },
+        {
+            let set = set();
             count(|| {
                 set.waiters.enter(&set.on(0));
                 assert!(set.waiters.leave(&set.on(0)));
@@ -207,7 +249,7 @@ fn costs<L: Lock<Counting>, W: Way>() -> [usize; ROWS.len()] {
     ]
 }
 
-const ROWS: [&str; 13] = [
+const ROWS: [&str; 14] = [
     "gives up, nobody else is ready",
     "gives up for another one",
     "sleeps, another one runs",
@@ -218,30 +260,62 @@ const ROWS: [&str; 13] = [
     "ends, another one runs",
     "starts one",
     "last look before halting",
+    "has nothing, one is ready on another CPU",
     "notes in a list that it waits, and leaves it",
     "looks and notes at once",
     "wakes the first of a list, nobody waits",
 ];
 
-fn main() -> ExitCode {
-    // With a lock that takes one locked instruction to take and none to give back. Mcs takes one more
-    // to give back, so it costs twice as much wherever there is a lock.
-    let columns = [
-        ("one queue", costs::<Ticket<Counting>, OneQueue>()),
-        ("exchange", costs::<Exchange<Counting>, OneQueue>()),
-        ("mcs", costs::<Mcs<Counting>, OneQueue>()),
-    ];
-    print!("{:46}", "locked instructions, without rivals");
-    for (name, _) in &columns {
+/// A name and its costs for each column.
+type Column = (&'static str, [usize; ROWS.len()]);
+
+fn print(title: &str, columns: &[Column]) {
+    print!("{title:46}");
+    for (name, _) in columns {
         print!("{name:>12}");
     }
     println!();
     for (row, text) in ROWS.iter().enumerate() {
         print!("{text:46}");
-        for (_, costs) in &columns {
+        for (_, costs) in columns {
             print!("{:>12}", costs[row]);
         }
         println!();
     }
+    println!();
+}
+
+fn main() -> ExitCode {
+    // With a lock that takes one locked instruction to take and none to give back. Mcs takes one more
+    // to give back, so it costs twice as much wherever there is a lock.
+    let one_queue = costs::<Ticket<Counting>, OneQueue>();
+    print(
+        "locked instructions, one queue, by lock",
+        &[
+            ("ticket", one_queue),
+            ("exchange", costs::<Exchange<Counting>, OneQueue>()),
+            ("mcs", costs::<Mcs<Counting>, OneQueue>()),
+        ],
+    );
+    print(
+        "one queue, ticket, until the stack is left",
+        &[
+            ("put back", one_queue),
+            ("passed over", costs::<Ticket<Counting>, PassedOver>()),
+            ("waited for", costs::<Ticket<Counting>, WaitedFor>()),
+            ("lock held", costs::<Ticket<Counting>, LockHeld>()),
+        ],
+    );
+    print(
+        "ticket, by way",
+        &[
+            ("one queue", one_queue),
+            ("fixed", costs::<Ticket<Counting>, Fixed>()),
+            ("evening out", costs::<Ticket<Counting>, EveningOut>()),
+            ("taking", costs::<Ticket<Counting>, Taking>()),
+            ("one word", costs::<Ticket<Counting>, OneWord>()),
+            ("to halted", costs::<Ticket<Counting>, ToHalted>()),
+        ],
+    );
     ExitCode::SUCCESS
 }

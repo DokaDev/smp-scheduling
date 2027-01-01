@@ -1,16 +1,28 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-//! Tasks one behind the other. The links lie with the tasks, so a task is in one list at a time and no
-//! list can be full.
+//! Tasks one behind the other. The links lie with the tasks, so no list can be full, and a task is in
+//! one list at a time for each pair of links that it has.
 
 use smp_locks::memory::{Memory, Plain};
 
 const NOBODY: usize = 0;
 
 pub struct List<M: Memory> {
-    /// Numbers of tasks, + 1.
+    /// Numbers of tasks, + 1. Without a first one the last one is old.
     first: M::Plain,
-    /// Old if there is no first one.
     last: M::Plain,
+}
+
+/// Numbers of tasks, + 1. Old in the last task of a list, and in the first one.
+pub struct Links<M: Memory> {
+    behind: M::Plain,
+    before: M::Plain,
+}
+
+impl<M: Memory> Links<M> {
+    pub const NEW: Self = Self {
+        behind: M::Plain::ZERO,
+        before: M::Plain::ZERO,
+    };
 }
 
 impl<M: Memory> List<M> {
@@ -28,18 +40,38 @@ impl<M: Memory> List<M> {
     }
 
     /// # Safety
-    /// As above, and the task is in no list.
+    /// As above, and the task is in no list with these links.
     #[inline]
-    pub unsafe fn append<'a>(&self, link: impl Fn(usize) -> &'a M::Plain, task: usize) {
+    pub unsafe fn append<'a>(&self, links: impl Fn(usize) -> &'a Links<M>, task: usize) {
         // SAFETY: the caller sees to it.
         unsafe {
-            link(task).write(NOBODY);
             if self.is_empty() {
                 self.first.write(task + 1);
             } else {
-                link(self.last.read() - 1).write(task + 1);
+                let last = self.last.read();
+                links(last - 1).behind.write(task + 1);
+                links(task).before.write(last);
             }
             self.last.write(task + 1);
+        }
+    }
+
+    /// In front of all others.
+    ///
+    /// # Safety
+    /// As for `append`.
+    #[inline]
+    pub unsafe fn prepend<'a>(&self, links: impl Fn(usize) -> &'a Links<M>, task: usize) {
+        // SAFETY: the caller sees to it.
+        unsafe {
+            if self.is_empty() {
+                self.last.write(task + 1);
+            } else {
+                let first = self.first.read();
+                links(first - 1).before.write(task + 1);
+                links(task).behind.write(first);
+            }
+            self.first.write(task + 1);
         }
     }
 
@@ -48,44 +80,70 @@ impl<M: Memory> List<M> {
     /// # Safety
     /// As above.
     #[inline]
-    pub unsafe fn take_first<'a>(&self, link: impl Fn(usize) -> &'a M::Plain) -> Option<usize> {
+    pub unsafe fn take_first<'a>(&self, links: impl Fn(usize) -> &'a Links<M>) -> Option<usize> {
         // SAFETY: the caller sees to it.
         unsafe {
             let first = self.first.read().checked_sub(1)?;
-            self.first.write(link(first).read());
+            let behind = if self.last.read() == first + 1 {
+                NOBODY
+            } else {
+                links(first).behind.read()
+            };
+            self.first.write(behind);
             Some(first)
         }
     }
 
-    /// Whether the task was in it.
+    /// The one that came last.
     ///
     /// # Safety
     /// As above.
-    pub unsafe fn remove<'a>(&self, link: impl Fn(usize) -> &'a M::Plain, task: usize) -> bool
-    where
-        M::Plain: 'a,
-    {
+    #[inline]
+    pub unsafe fn take_last<'a>(&self, links: impl Fn(usize) -> &'a Links<M>) -> Option<usize> {
         // SAFETY: the caller sees to it.
         unsafe {
-            let mut before = NOBODY;
-            let mut at = self.first.read();
-            while at != NOBODY && at != task + 1 {
-                before = at;
-                at = link(at - 1).read();
-            }
-            if at == NOBODY {
-                return false;
-            }
-            let behind = link(task).read();
-            if before == NOBODY {
-                self.first.write(behind);
+            let first = self.first.read().checked_sub(1)?;
+            let last = self.last.read() - 1;
+            if first == last {
+                self.first.write(NOBODY);
             } else {
-                link(before - 1).write(behind);
+                self.last.write(links(last).before.read());
             }
-            if behind == NOBODY {
-                self.last.write(before);
+            Some(last)
+        }
+    }
+
+    /// The first one of which `wanted` is true.
+    ///
+    /// # Safety
+    /// As above.
+    pub unsafe fn take_if<'a>(
+        &self,
+        links: impl Fn(usize) -> &'a Links<M>,
+        wanted: impl Fn(usize) -> bool,
+    ) -> Option<usize> {
+        // SAFETY: the caller sees to it.
+        unsafe {
+            let first = self.first.read().checked_sub(1)?;
+            let last = self.last.read() - 1;
+            let mut at = first;
+            while !wanted(at) {
+                if at == last {
+                    return None;
+                }
+                at = links(at).behind.read() - 1;
             }
-            true
+            if at == first {
+                return self.take_first(links);
+            }
+            if at == last {
+                return self.take_last(links);
+            }
+            let Links { behind, before } = links(at);
+            let (behind, before) = (behind.read(), before.read());
+            links(before - 1).behind.write(behind);
+            links(behind - 1).before.write(before);
+            Some(at)
         }
     }
 }

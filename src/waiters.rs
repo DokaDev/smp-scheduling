@@ -58,7 +58,9 @@ impl<M: Memory, L: Lock<M>, const CPUS: usize> Waiters<M, L, CPUS> {
         let task = here.running().expect("a task waits");
         // SAFETY: behind the lock.
         self.locked(here.cpu(), |tasks| unsafe {
-            tasks.remove(|task| here.waits(task), task)
+            tasks
+                .take_if(|task| here.waits(task), |other| other == task)
+                .is_some()
         })
     }
 

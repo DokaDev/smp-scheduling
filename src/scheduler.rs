@@ -1,17 +1,17 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 //! The ready tasks, and the state of each CPU and of each task.
 //!
-//! A task is ready and in the queue, or a CPU runs it, or it sleeps, or its number is free. In between,
+//! A task is ready and in a queue, or a CPU runs it, or it sleeps, or its number is free. In between,
 //! from `next` to `left`, it belongs to the CPU that leaves it.
 
 use core::marker::PhantomData;
-use core::sync::atomic::Ordering::{AcqRel, Acquire, Relaxed, Release};
+use core::sync::atomic::Ordering::{AcqRel, Acquire, Relaxed, Release, SeqCst};
 
 use smp_locks::Lock;
 use smp_locks::memory::{Memory, Plain, Word};
 
-use crate::list::List;
-use crate::way::{Noted, Saved, Way};
+use crate::list::{Links, List};
+use crate::way::{From, Halted, Held, Many, Noted, Queues, Saved, Takes, Way, Which, Woken};
 use crate::{Calls, Next, Time, Timer, Why};
 
 /// In place of the number of a task, + 1.
@@ -37,11 +37,13 @@ struct Task<M: Memory> {
     /// Those that have come and were not used yet, or `ASLEEP`.
     wakeups: M::Word,
     used: M::Word,
-    /// The one behind it in the queue.
-    next: M::Plain,
-    /// The one behind it in a list of those who wait. Another link: a task that has noted there that it
-    /// is about to sleep can still be cut off.
-    waits: M::Plain,
+    /// Whether a CPU is on its stack. Only if a task is in the queue before it was left.
+    entered: M::Word,
+    /// For the queues.
+    links: Links<M>,
+    /// For lists of those who wait. Others: a task that has noted there that it is about to sleep can
+    /// still be cut off.
+    waits: Links<M>,
     /// Of those that sleep until a time: the time, and who is next on that CPU.
     until: M::Plain,
     later: M::Plain,
@@ -49,18 +51,24 @@ struct Task<M: Memory> {
     last: M::Plain,
 }
 
-/// Used by this CPU alone.
+/// Used by this CPU alone, apart from `halted`.
 #[repr(align(128))]
 struct Cpu<M: Memory> {
     running: M::Plain,
     /// When its turn began.
     began: M::Plain,
+    /// When this CPU last compared its queue with the others.
+    evened: M::Plain,
     /// The task that `left` is about, times `KINDS`, and what becomes of it. Or 0.
     leaves: M::Plain,
     /// What `left` returns beside its own.
     calls: M::Plain,
     /// First of those that sleep until a time, the earliest first.
     sleepers: M::Plain,
+    /// Tasks on the way from the queue of another CPU to the own one.
+    hands: List<M>,
+    /// Has nothing to do and waits for a message.
+    halted: Apart<M::Word>,
 }
 
 #[repr(align(128))]
@@ -68,17 +76,23 @@ struct Queue<M: Memory, L: Lock<M>, const CPUS: usize> {
     lock: L,
     tasks: List<M>,
     /// CPUs that have found it empty and wait for a message, bits. Behind the lock like the tasks: who
-    /// puts one in sees every CPU that has looked before, and who looks later sees the task.
+    /// puts one in sees every CPU that has looked before, and who looks later sees the task. Enough if
+    /// nobody has to look at more than one queue.
     halted: M::Plain,
+    /// How many tasks are in it, if there is one for each CPU. Written behind the lock.
+    length: M::Word,
     places: [Apart<L::Place>; CPUS],
 }
 
 /// For at most 64 CPUs.
 pub struct Scheduler<M: Memory, L: Lock<M>, W: Way, const CPUS: usize, const TASKS: usize> {
-    queue: Queue<M, L, CPUS>,
+    /// With one queue only the first one is used.
+    queues: [Queue<M, L, CPUS>; CPUS],
     cpus: [Cpu<M>; CPUS],
     tasks: [Task<M>; TASKS],
-    turn: M::Word,
+    /// CPUs that have halted, bits, if all note it in one word.
+    halted: Apart<M::Word>,
+    turn: Apart<M::Word>,
     way: PhantomData<fn() -> W>,
 }
 
@@ -88,41 +102,60 @@ impl<M: Memory, L: Lock<M>, W: Way, const CPUS: usize, const TASKS: usize>
     /// No task exists, and no CPU has one. All numbers are free.
     pub const NEW: Self = {
         assert!(CPUS <= usize::BITS as usize);
+        let each = matches!(W::QUEUES, Queues::Each);
+        let moves = W::TAKES.is_some() || W::EVENS.is_some();
+        assert!(each || !moves, "nobody to take from");
+        assert!(
+            moves || matches!(W::WOKEN, Woken::WhereItRan),
+            "a task that stays where it was started is woken there"
+        );
+        assert!(
+            !each || matches!(W::SAVED, Saved::PutBackByLeft),
+            "the other forms are made for one queue"
+        );
         Self {
-            queue: Queue {
-                lock: L::NEW,
-                tasks: List::NEW,
-                halted: M::Plain::ZERO,
-                places: [const { Apart(L::NEW_PLACE) }; CPUS],
-            },
+            queues: [const {
+                Queue {
+                    lock: L::NEW,
+                    tasks: List::NEW,
+                    halted: M::Plain::ZERO,
+                    length: M::Word::ZERO,
+                    places: [const { Apart(L::NEW_PLACE) }; CPUS],
+                }
+            }; CPUS],
             cpus: [const {
                 Cpu {
                     running: M::Plain::ZERO,
                     began: M::Plain::ZERO,
+                    evened: M::Plain::ZERO,
                     leaves: M::Plain::ZERO,
                     calls: M::Plain::ZERO,
                     sleepers: M::Plain::ZERO,
+                    hands: List::NEW,
+                    halted: Apart(M::Word::ZERO),
                 }
             }; CPUS],
             tasks: [const {
                 Task {
                     wakeups: M::Word::ZERO,
                     used: M::Word::ZERO,
-                    next: M::Plain::ZERO,
-                    waits: M::Plain::ZERO,
+                    entered: M::Word::ZERO,
+                    links: Links::NEW,
+                    waits: Links::NEW,
                     until: M::Plain::ZERO,
                     later: M::Plain::ZERO,
                     last: M::Plain::ZERO,
                 }
             }; TASKS],
-            turn: M::Word::ZERO,
+            halted: Apart(M::Word::ZERO),
+            turn: Apart(M::Word::ZERO),
             way: PhantomData,
         }
     };
 
     /// How long a turn is. Before that it is over at once.
     pub fn set_turn(&self, turn: Time) {
-        self.turn.store(turn, Relaxed);
+        self.turn.0.store(turn, Relaxed);
     }
 
     /// What the CPU with this number has to do with the tasks.
@@ -153,6 +186,11 @@ pub struct Here<'a, M: Memory, L: Lock<M>, W: Way, const CPUS: usize, const TASK
 impl<M: Memory, L: Lock<M>, W: Way, const CPUS: usize, const TASKS: usize>
     Here<'_, M, L, W, CPUS, TASKS>
 {
+    const ONE: bool = matches!(W::QUEUES, Queues::One);
+    /// Whether CPUs note in words without a lock that they have halted: who puts a task into one queue
+    /// may have to call a CPU that looks at all of them.
+    const IN_WORDS: bool = W::TAKES.is_some() || matches!(W::WOKEN, Woken::ToHalted);
+
     /// The task that this CPU runs.
     #[inline]
     pub fn running(&self) -> Option<usize> {
@@ -173,47 +211,49 @@ impl<M: Memory, L: Lock<M>, W: Way, const CPUS: usize, const TASKS: usize>
     pub fn start(&self, task: usize, on: usize) -> Calls {
         // SAFETY: the number was claimed, and nobody else knows the task before it is in the queue.
         unsafe { self.all.tasks[task].last.write(on) };
-        self.put(task)
+        self.put(task, on)
     }
 
     pub fn next(&self, why: Why, now: Time) -> Next {
         let me = self.me();
         let old = self.running();
         let sleeps = matches!(why, Why::Sleeps | Why::SleepsUntil(_));
-        if sleeps && old.is_some_and(|task| self.uses_wakeup(task)) {
-            return Next::Same;
+        if let Some(task) = old.filter(|_| sleeps) {
+            if self.uses_wakeup(task) {
+                return Next::Same;
+            }
+            if let Why::SleepsUntil(until) = why {
+                self.sleeps_until(task, until);
+            }
         }
-        let next = self.take();
-        if next.is_none() && matches!(why, Why::GivesUp | Why::Idle) {
-            // SAFETY: only this CPU uses what belongs to it.
-            unsafe { me.began.write(now) };
-            return Next::Same;
+        let then = match why {
+            Why::Ends => SET_FREE,
+            _ if sleeps => PUT_TO_SLEEP,
+            _ => PUT_BACK,
+        };
+        let next = match W::SAVED {
+            Saved::PutBackByLeft => self.take(why, now),
+            _ => self.change(old, then),
+        };
+        if let (Saved::NotLookedAt, Why::Ends, Some(task)) = (W::SAVED, why, old) {
+            self.set_free(task);
         }
-        if let (Why::SleepsUntil(until), Some(task)) = (why, old) {
-            self.sleeps_until(task, until);
-        }
-        // SAFETY: as above. The task that was taken out of the queue is this CPU's too.
+        // SAFETY: only this CPU uses what belongs to it. The task that was taken out of the queue is its
+        // own too.
         unsafe {
-            me.running.write(next.map_or(NOBODY, |task| task + 1));
             me.began.write(now);
+            match next {
+                // None, or only the old one.
+                None if matches!(why, Why::Idle | Why::GivesUp) => return Next::Same,
+                _ if next.is_some() && next == old => return Next::Same,
+                _ => {}
+            }
+            me.running.write(next.map_or(NOBODY, |task| task + 1));
             if let Some(task) = next {
                 self.all.tasks[task].last.write(self.cpu);
             }
-        }
-        if let Some(task) = old {
-            let then = match why {
-                Why::Ends => SET_FREE,
-                _ if sleeps => PUT_TO_SLEEP,
-                _ => PUT_BACK,
-            };
-            match W::SAVED {
-                // SAFETY: as above.
-                Saved::PutBackByLeft => unsafe { me.leaves.write(task * KINDS + then) },
-                Saved::NotLookedAt => {
-                    let Calls(calls) = self.leave(task, then);
-                    // SAFETY: as above.
-                    unsafe { me.calls.write(calls) };
-                }
+            if let Some(task) = old {
+                me.leaves.write(task * KINDS + then);
             }
         }
         next.map_or(Next::Nothing, Next::Run)
@@ -223,50 +263,106 @@ impl<M: Memory, L: Lock<M>, W: Way, const CPUS: usize, const TASKS: usize>
     pub fn left(&self) -> Calls {
         let me = self.me();
         // SAFETY: only this CPU uses what belongs to it.
-        let (leaves, calls) = unsafe {
-            let before = (me.leaves.read(), me.calls.read());
+        let (leaves, kept) = unsafe {
+            let before = (me.leaves.read(), Calls(me.calls.read()));
             me.leaves.write(0);
-            me.calls.write(0);
+            if !before.1.is_empty() {
+                me.calls.write(0);
+            }
             before
         };
-        match leaves {
-            0 => Calls(calls),
-            _ => self.leave(leaves / KINDS, leaves % KINDS),
+        if leaves == 0 {
+            return kept;
         }
+        let (task, then) = (leaves / KINDS, leaves % KINDS);
+        if matches!(W::SAVED, Saved::PutBackByLeft) {
+            let stays = match then {
+                PUT_BACK => true,
+                PUT_TO_SLEEP => !self.falls_asleep(task),
+                _ => {
+                    self.set_free(task);
+                    false
+                }
+            };
+            return if stays {
+                kept.and(self.put(task, self.cpu))
+            } else {
+                kept
+            };
+        }
+        // Everything else was done by `change`.
+        if matches!(W::SAVED, Saved::LockHeld) {
+            self.unlock(self.queue());
+        }
+        // Release: the registers are saved.
+        self.all.tasks[task].entered.store(0, Release);
+        if then == SET_FREE && !matches!(W::SAVED, Saved::NotLookedAt) {
+            self.set_free(task);
+        }
+        kept
     }
 
     /// One wakeup for this task. If it sleeps, it is ready now. Otherwise the wakeup counts the next
     /// time it is about to sleep.
     pub fn wake(&self, task: usize) -> Calls {
         // Release: what the waker did before is seen by the task. Acquire: its registers are saved.
-        if self.all.tasks[task].wakeups.fetch_add(1, AcqRel) == ASLEEP {
-            self.put(task)
-        } else {
-            Calls::NOBODY
+        if self.all.tasks[task].wakeups.fetch_add(1, AcqRel) != ASLEEP {
+            return Calls::NOBODY;
         }
+        if matches!(W::WOKEN, Woken::WhereItIsWoken) {
+            return self.put(task, self.cpu);
+        }
+        // SAFETY: whoever makes a task ready is the only one who uses it until it is in the queue.
+        let last = unsafe { self.all.tasks[task].last.read() };
+        if matches!(W::WOKEN, Woken::ToHalted)
+            && let Some(cpu) = self.claim_halted([last, self.cpu], |_| true)
+        {
+            return self.put(task, cpu).and(self.message(cpu));
+        }
+        self.put(task, last)
     }
 
-    /// The last look before the CPU halts. If it is true, no task was ready, and who puts one into the
-    /// queue from now on calls this CPU or another one that has halted.
+    /// The last look before the CPU halts. If it is true, no task was ready that it could run, and who
+    /// puts one into a queue from now on calls this CPU or another one that has halted.
     pub fn about_to_halt(&self) -> bool {
-        // SAFETY: called behind the lock, like the other one.
-        let look = |queue: &Queue<M, L, CPUS>| unsafe { queue.tasks.is_empty() };
-        // SAFETY: as above.
-        let note = |queue: &Queue<M, L, CPUS>| unsafe {
-            queue.halted.write(queue.halted.read() | self.bit());
-        };
         match W::NOTED {
-            Noted::BeforeLastLook => self.locked(|queue| {
-                let empty = look(queue);
-                if empty {
-                    note(queue);
+            Noted::BeforeLastLook if Self::IN_WORDS => {
+                self.note_halted();
+                // Who puts a task in writes the length and then looks at this note, with a fence between
+                // them too. So at least one of the two sees what the other one has written.
+                M::fence(SeqCst);
+                let empty = self.looks_empty();
+                if !empty {
+                    self.note_awake();
                 }
                 empty
+            }
+            Noted::BeforeLastLook => self.locked(self.queue(), |queue| {
+                // SAFETY: behind the lock.
+                unsafe {
+                    let empty = queue.tasks.is_empty();
+                    if empty {
+                        queue.halted.write(queue.halted.read() | self.bit());
+                    }
+                    empty
+                }
             }),
-            Noted::AfterLastLook => {
-                let empty = self.locked(look);
+            Noted::AfterLastLook if Self::IN_WORDS => {
+                let empty = self.looks_empty();
                 if empty {
-                    self.locked(note);
+                    self.note_halted();
+                    M::fence(SeqCst);
+                }
+                empty
+            }
+            Noted::AfterLastLook => {
+                // SAFETY: behind the lock.
+                let empty = self.locked(self.queue(), |queue| unsafe { queue.tasks.is_empty() });
+                if empty {
+                    // SAFETY: as above.
+                    self.locked(self.queue(), |queue| unsafe {
+                        queue.halted.write(queue.halted.read() | self.bit());
+                    });
                 }
                 empty
             }
@@ -284,8 +380,14 @@ impl<M: Memory, L: Lock<M>, W: Way, const CPUS: usize, const TASKS: usize>
                 first.map(|task| self.all.tasks[task].until.read()),
             )
         };
-        let over = self.running().map(|_| self.turn_ends(began));
-        [over, wakes].into_iter().flatten().min()
+        let compares = if self.running().is_some() {
+            Some(self.turns_after(began, 1))
+        } else if W::TAKES.is_none() {
+            self.evens_at()
+        } else {
+            None
+        };
+        [compares, wakes].into_iter().flatten().min()
     }
 
     /// The timer has come, or something else: wakes the tasks whose time it is.
@@ -311,7 +413,7 @@ impl<M: Memory, L: Lock<M>, W: Way, const CPUS: usize, const TASKS: usize>
         let began = unsafe { me.began.read() };
         Timer {
             calls,
-            over: self.running().is_some() && self.turn_ends(began) <= now,
+            over: self.running().is_some() && self.turns_after(began, 1) <= now,
         }
     }
 
@@ -319,8 +421,8 @@ impl<M: Memory, L: Lock<M>, W: Way, const CPUS: usize, const TASKS: usize>
         self.cpu
     }
 
-    /// The link of a task for lists of those who wait.
-    pub(crate) fn waits(&self, task: usize) -> &M::Plain {
+    /// The links of a task for lists of those who wait.
+    pub(crate) fn waits(&self, task: usize) -> &Links<M> {
         &self.all.tasks[task].waits
     }
 
@@ -328,79 +430,487 @@ impl<M: Memory, L: Lock<M>, W: Way, const CPUS: usize, const TASKS: usize>
         &self.all.cpus[self.cpu]
     }
 
+    /// The one that this CPU takes its tasks from.
+    fn queue(&self) -> &Queue<M, L, CPUS> {
+        &self.all.queues[if Self::ONE { 0 } else { self.cpu }]
+    }
+
+    fn links(&self, task: usize) -> &Links<M> {
+        &self.all.tasks[task].links
+    }
+
     fn bit(&self) -> usize {
         1 << self.cpu
     }
 
-    fn turn_ends(&self, began: Time) -> Time {
-        began.saturating_add(self.all.turn.load(Relaxed))
+    fn turns_after(&self, time: Time, turns: usize) -> Time {
+        let turn = self.all.turn.0.load(Relaxed);
+        time.saturating_add(turn.saturating_mul(turns))
     }
 
-    fn locked<R>(&self, work: impl FnOnce(&Queue<M, L, CPUS>) -> R) -> R {
-        let queue = &self.all.queue;
-        let Apart(place) = &queue.places[self.cpu];
-        // SAFETY: the place belongs to this CPU, interrupts are off, and the scheduler stays where it is.
-        unsafe {
-            queue.lock.lock(place);
-            let result = work(queue);
-            queue.lock.unlock(place);
-            result
+    /// When this CPU compares its queue with the others again.
+    fn evens_at(&self) -> Option<Time> {
+        // SAFETY: only this CPU uses it.
+        W::EVENS.map(|evens| self.turns_after(unsafe { self.me().evened.read() }, evens.every))
+    }
+
+    /// A message for this CPU, unless it is the own one: that looks again anyway.
+    fn message(&self, cpu: usize) -> Calls {
+        if cpu == self.cpu {
+            Calls::NOBODY
+        } else {
+            Calls::one(cpu)
         }
     }
 
-    fn take(&self) -> Option<usize> {
-        self.locked(|queue| {
+    fn lock(&self, queue: &Queue<M, L, CPUS>) {
+        let Apart(place) = &queue.places[self.cpu];
+        // SAFETY: the place belongs to this CPU, interrupts are off, and the scheduler stays where it is.
+        unsafe { queue.lock.lock(place) };
+    }
+
+    fn unlock(&self, queue: &Queue<M, L, CPUS>) {
+        let Apart(place) = &queue.places[self.cpu];
+        // SAFETY: as above, and this CPU has taken the lock.
+        unsafe { queue.lock.unlock(place) };
+    }
+
+    #[inline]
+    fn locked<R>(
+        &self,
+        queue: &Queue<M, L, CPUS>,
+        work: impl FnOnce(&Queue<M, L, CPUS>) -> R,
+    ) -> R {
+        self.lock(queue);
+        let result = work(queue);
+        self.unlock(queue);
+        result
+    }
+
+    /// The next one for this CPU, out of its queue or that of another one.
+    fn take(&self, why: Why, now: Time) -> Option<usize> {
+        if let Some(evens) = W::EVENS
+            && self.evens_at().is_some_and(|time| time <= now)
+        {
+            // SAFETY: only this CPU uses it.
+            unsafe { self.me().evened.write(now) };
+            let first = self.even_out(evens.from, matches!(why, Why::Idle));
+            if first.is_some() {
+                return first;
+            }
+        }
+        let own = self.take_own(matches!(why, Why::Idle));
+        match W::TAKES {
+            // Who gives up still has something to do: itself.
+            Some(takes) if own.is_none() && !matches!(why, Why::GivesUp) => self.take_other(takes),
+            _ => own,
+        }
+    }
+
+    fn take_own(&self, was_idle: bool) -> Option<usize> {
+        let queue = self.queue();
+        if was_idle && Self::IN_WORDS {
+            self.note_awake();
+        }
+        // Whoever puts one in now calls this CPU, or it looks once more before it halts.
+        if !Self::ONE && (Self::IN_WORDS || !was_idle) && queue.length.load(Relaxed) == 0 {
+            return None;
+        }
+        self.locked(queue, |queue| {
             // SAFETY: behind the lock.
             unsafe {
-                let halted = queue.halted.read();
-                if halted & self.bit() != 0 {
-                    queue.halted.write(halted & !self.bit());
+                if !Self::IN_WORDS {
+                    self.awake_in(queue);
                 }
-                queue.tasks.take_first(|task| &self.all.tasks[task].next)
+                let task = queue.tasks.take_first(|task| self.links(task))?;
+                self.shorter(queue, 1);
+                Some(task)
             }
         })
+    }
+
+    /// # Safety
+    /// This CPU holds the lock of the queue.
+    unsafe fn awake_in(&self, queue: &Queue<M, L, CPUS>) {
+        // SAFETY: the caller sees to it.
+        unsafe {
+            let halted = queue.halted.read();
+            if halted & self.bit() != 0 {
+                queue.halted.write(halted & !self.bit());
+            }
+        }
+    }
+
+    /// Called behind the lock, after tasks were taken out.
+    fn shorter(&self, queue: &Queue<M, L, CPUS>, by: usize) {
+        if !Self::ONE {
+            queue.length.store(queue.length.load(Relaxed) - by, Relaxed);
+        }
+    }
+
+    /// Takes from the queues of others until one has something. At most as many tries as there are
+    /// others: who finds nothing looks again before it halts.
+    fn take_other(&self, takes: Takes) -> Option<usize> {
+        for step in 1..CPUS {
+            let from = match takes.from {
+                From::Next => (self.cpu + step) % CPUS,
+                From::Longest => self.longest()?,
+            };
+            if self.all.queues[from].length.load(Relaxed) == 0 {
+                continue;
+            }
+            let many = |length: usize| match takes.many {
+                Many::One => length.min(1),
+                Many::Half => length.div_ceil(2),
+            };
+            if self.take_into_hands(from, many, takes.which) == 0 {
+                continue;
+            }
+            // SAFETY: only this CPU uses it.
+            let first = unsafe { self.me().hands.take_first(|task| self.links(task)) };
+            if matches!(takes.many, Many::Half) {
+                self.put_down(false);
+            }
+            return first;
+        }
+        None
+    }
+
+    /// Of the others. `None` if all are empty.
+    fn longest(&self) -> Option<usize> {
+        let length = |cpu: &usize| self.all.queues[*cpu].length.load(Relaxed);
+        // The next ones first, so that not all take from the same one.
+        let others = (1..CPUS).map(|step| (self.cpu + step) % CPUS);
+        let (length, cpu) =
+            others
+                .map(|cpu| (length(&cpu), cpu))
+                .fold((0, self.cpu), |longest, other| {
+                    if other.0 > longest.0 { other } else { longest }
+                });
+        (length > 0).then_some(cpu)
+    }
+
+    /// Returns the next one for this CPU if it has got any.
+    fn even_out(&self, least: usize, is_idle: bool) -> Option<usize> {
+        let from = self.longest()?;
+        // Each of the others has one more that it runs.
+        let own = self.queue().length.load(Relaxed);
+        let many = |length: usize| {
+            let more = (length + usize::from(is_idle)).saturating_sub(own);
+            if more >= least {
+                (more / 2).max(1).min(length)
+            } else {
+                0
+            }
+        };
+        if self.take_into_hands(from, many, Which::Oldest) == 0 {
+            return None;
+        }
+        self.put_down(true)
+    }
+
+    /// Takes `many` of so many out of the queue of another CPU, and returns how many it got. They keep
+    /// their order.
+    fn take_into_hands(
+        &self,
+        from: usize,
+        many: impl FnOnce(usize) -> usize,
+        which: Which,
+    ) -> usize {
+        let hands = &self.me().hands;
+        if matches!(W::HELD, Held::OwnFirst) {
+            self.lock(self.queue());
+        }
+        let taken = self.locked(&self.all.queues[from], |queue| {
+            let many = many(queue.length.load(Relaxed));
+            let links = |task| self.links(task);
+            for _ in 0..many {
+                // SAFETY: behind the lock, and only this CPU uses its hands.
+                unsafe {
+                    match which {
+                        Which::Oldest => {
+                            let task = queue.tasks.take_first(links);
+                            hands.append(links, task.expect("the length is right"));
+                        }
+                        Which::Newest => {
+                            let task = queue.tasks.take_last(links);
+                            hands.prepend(links, task.expect("the length is right"));
+                        }
+                    }
+                }
+            }
+            if many > 0 {
+                self.shorter(queue, many);
+            }
+            many
+        });
+        if matches!(W::HELD, Held::OwnFirst) {
+            self.unlock(self.queue());
+        }
+        taken
+    }
+
+    /// What is in the hands goes into the own queue. If `takes`, the first one comes out of it in the same
+    /// step.
+    ///
+    /// Meanwhile others may have seen these tasks nowhere, and halted. They are called in `left`, so this
+    /// is used only if this CPU has got a task and switches.
+    fn put_down(&self, takes: bool) -> Option<usize> {
+        let me = self.me();
+        let links = |task| self.links(task);
+        let mut count = 0;
+        // SAFETY: only this CPU uses what belongs to it.
+        if unsafe { me.hands.is_empty() } {
+            return None;
+        }
+        let first = self.locked(self.queue(), |queue| {
+            // SAFETY: as above, and the queue behind the lock.
+            unsafe {
+                while let Some(task) = me.hands.take_first(links) {
+                    queue.tasks.append(links, task);
+                    count += 1;
+                }
+                let first = if takes {
+                    queue.tasks.take_first(links)
+                } else {
+                    None
+                };
+                count -= usize::from(first.is_some());
+                let length = queue.length.load(Relaxed);
+                queue.length.store(length + count, Relaxed);
+                first
+            }
+        });
+        let mut calls = Calls::NOBODY;
+        if count > 0 && Self::IN_WORDS {
+            // As in `put`.
+            M::fence(SeqCst);
+        }
+        for _ in 0..count {
+            calls = calls.and(self.call_halted());
+        }
+        // SAFETY: as above.
+        unsafe { me.calls.write(calls.0) };
+        first
     }
 
     /// The task is ready, and nobody runs on its stack any more.
-    fn put(&self, task: usize) -> Calls {
-        // SAFETY: whoever makes a task ready is the only one who uses it until it is in the queue.
-        let last = unsafe { self.all.tasks[task].last.read() };
-        self.locked(|queue| {
-            // SAFETY: behind the lock.
+    fn put(&self, task: usize, on: usize) -> Calls {
+        if Self::ONE {
+            // SAFETY: behind the lock. Until it is in the queue, the task is used only by whoever makes
+            // it ready.
+            return self.locked(self.queue(), |queue| unsafe {
+                queue.tasks.append(|task| self.links(task), task);
+                self.call_from(queue, self.all.tasks[task].last.read())
+            });
+        }
+        let queue = &self.all.queues[on];
+        let halted = self.locked(queue, |queue| {
+            // SAFETY: as above.
             unsafe {
-                queue.tasks.append(|task| &self.all.tasks[task].next, task);
-                let halted = queue.halted.read();
-                if halted == 0 {
-                    return Calls::NOBODY;
+                queue.tasks.append(|task| self.links(task), task);
+                queue.length.store(queue.length.load(Relaxed) + 1, Relaxed);
+                if Self::IN_WORDS {
+                    return false;
                 }
-                // This one was halted until an interrupt came, and looks again after it.
-                let cpu = [self.cpu, last]
-                    .into_iter()
-                    .find(|cpu| halted >> cpu & 1 != 0)
-                    .unwrap_or(halted.trailing_zeros() as usize);
-                queue.halted.write(halted & !(1 << cpu));
-                if cpu == self.cpu {
-                    Calls::NOBODY
-                } else {
-                    Calls::one(cpu)
+                let halted = queue.halted.read() != 0;
+                if halted {
+                    queue.halted.write(0);
                 }
+                halted
             }
-        })
+        });
+        if halted {
+            return self.message(on);
+        }
+        if !Self::IN_WORDS {
+            return Calls::NOBODY;
+        }
+        // Between the new length and the look at who has halted. See `about_to_halt`.
+        M::fence(SeqCst);
+        if W::TAKES.is_some() {
+            return match self.claim_halted([on, self.cpu], |_| true) {
+                Some(cpu) => self.message(cpu),
+                None => Calls::NOBODY,
+            };
+        }
+        match self.claim_halted([on, on], |cpu| cpu == on) {
+            Some(cpu) => self.message(cpu),
+            None => Calls::NOBODY,
+        }
     }
 
-    fn leave(&self, task: usize, then: usize) -> Calls {
-        match then {
-            PUT_BACK => self.put(task),
-            // Release: the registers are saved. Acquire: what was done before a wakeup that has come.
-            PUT_TO_SLEEP if self.all.tasks[task].wakeups.fetch_add(ASLEEP, AcqRel) == 0 => {
-                Calls::NOBODY
+    /// One of the CPUs that wait for a message about this queue, and it does not wait any more.
+    ///
+    /// # Safety
+    /// This CPU holds the lock of the queue.
+    unsafe fn call_from(&self, queue: &Queue<M, L, CPUS>, last: usize) -> Calls {
+        // SAFETY: the caller sees to it.
+        unsafe {
+            let halted = queue.halted.read();
+            if halted == 0 {
+                return Calls::NOBODY;
             }
-            PUT_TO_SLEEP => self.put(task),
-            _ => {
-                self.all.tasks[task].used.store(FREE, Release);
-                Calls::NOBODY
+            // This one was halted until an interrupt came, and looks again after it.
+            let cpu = [self.cpu, last]
+                .into_iter()
+                .find(|cpu| halted >> cpu & 1 != 0)
+                .unwrap_or(halted.trailing_zeros() as usize);
+            queue.halted.write(halted & !(1 << cpu));
+            self.message(cpu)
+        }
+    }
+
+    fn call_halted(&self) -> Calls {
+        if W::TAKES.is_none() {
+            return Calls::NOBODY;
+        }
+        match self.claim_halted([self.cpu, self.cpu], |_| true) {
+            Some(cpu) => self.message(cpu),
+            None => Calls::NOBODY,
+        }
+    }
+
+    fn note_halted(&self) {
+        match W::HALTED {
+            Halted::EachAsked => self.me().halted.0.store(1, Relaxed),
+            Halted::OneWord => {
+                self.all.halted.0.fetch_add(self.bit(), Relaxed);
             }
         }
+    }
+
+    /// Nothing if somebody has called it already.
+    fn note_awake(&self) {
+        match W::HALTED {
+            Halted::EachAsked => {
+                let halted = &self.me().halted.0;
+                if halted.load(Relaxed) != 0 {
+                    halted.store(0, Relaxed);
+                }
+            }
+            Halted::OneWord => {
+                self.claim_one(self.cpu);
+            }
+        }
+    }
+
+    /// Finds a CPU that has halted, these two first, and takes its note away, so that nobody else calls
+    /// it for another task.
+    fn claim_halted(&self, first: [usize; 2], wanted: impl Fn(usize) -> bool) -> Option<usize> {
+        let all = match W::HALTED {
+            Halted::EachAsked => usize::MAX,
+            Halted::OneWord => self.all.halted.0.load(Relaxed),
+        };
+        if all == 0 {
+            return None;
+        }
+        first
+            .into_iter()
+            .chain(0..CPUS)
+            .find(|cpu| wanted(*cpu) && all >> cpu & 1 != 0 && self.claim_one(*cpu))
+    }
+
+    /// Whether this CPU had halted, and nobody else has called it.
+    fn claim_one(&self, cpu: usize) -> bool {
+        match W::HALTED {
+            Halted::EachAsked => {
+                let halted = &self.all.cpus[cpu].halted.0;
+                halted.load(Relaxed) != 0 && halted.compare_exchange(1, 0, Relaxed, Relaxed).is_ok()
+            }
+            Halted::OneWord => {
+                let halted = &self.all.halted.0;
+                let mut old = halted.load(Relaxed);
+                while old >> cpu & 1 != 0 {
+                    match halted.compare_exchange(old, old & !(1 << cpu), Relaxed, Relaxed) {
+                        Ok(_) => return true,
+                        Err(newer) => old = newer,
+                    }
+                }
+                false
+            }
+        }
+    }
+
+    /// Whether there is nothing that this CPU could run.
+    fn looks_empty(&self) -> bool {
+        let empty = |cpu: usize| self.all.queues[cpu].length.load(Relaxed) == 0;
+        if W::TAKES.is_some() {
+            (0..CPUS).all(empty)
+        } else {
+            empty(self.cpu)
+        }
+    }
+
+    /// The forms in which the old task is in the queue before it was left: it goes in and the next one
+    /// comes out in one step. What `put` would return is kept for `left`.
+    fn change(&self, old: Option<usize>, then: usize) -> Option<usize> {
+        let queue = self.queue();
+        self.lock(queue);
+        // Behind the lock. With `LockHeld` who wakes it from now on waits there until it was left.
+        let back = old.filter(|task| match then {
+            PUT_BACK => true,
+            PUT_TO_SLEEP => !self.falls_asleep(*task),
+            _ => false,
+        });
+        let links = |task| self.links(task);
+        // SAFETY: behind the lock, and only this CPU uses what belongs to it.
+        let next = unsafe {
+            self.awake_in(queue);
+            if let Some(task) = back {
+                queue.tasks.append(links, task);
+                if matches!(W::SAVED, Saved::WaitedForInTwoSteps) {
+                    self.unlock(queue);
+                    self.lock(queue);
+                }
+            }
+            let next = match W::SAVED {
+                Saved::PassedOver if old.is_some() => queue.tasks.take_if(links, |task| {
+                    // Acquire: the registers are saved.
+                    Some(task) == old || self.all.tasks[task].entered.load(Acquire) == 0
+                }),
+                _ => queue.tasks.take_first(links),
+            };
+            let calls = if back.is_some() && next != old {
+                self.call_from(queue, self.cpu)
+            } else {
+                Calls::NOBODY
+            };
+            self.me().calls.write(calls.0);
+            next
+        };
+        if !matches!(W::SAVED, Saved::LockHeld) || old.is_none() || next == old {
+            self.unlock(queue);
+        }
+        if let Some(task) = next.filter(|task| Some(*task) != old) {
+            let entered = &self.all.tasks[task].entered;
+            // For a CPU that was here before this one, so never in a circle.
+            let waits = match W::SAVED {
+                Saved::PassedOver => old.is_none(),
+                Saved::WaitedFor | Saved::WaitedForInTwoSteps => true,
+                _ => false,
+            };
+            if waits {
+                while entered.load(Acquire) != 0 {
+                    M::pause();
+                }
+            }
+            if !matches!(W::SAVED, Saved::LockHeld) {
+                entered.store(1, Relaxed);
+            }
+        }
+        next
+    }
+
+    /// Whether the task sleeps now. If not, a wakeup has come and is used.
+    fn falls_asleep(&self, task: usize) -> bool {
+        // Release: the registers are saved. Acquire: what was done before a wakeup that has come.
+        self.all.tasks[task].wakeups.fetch_add(ASLEEP, AcqRel) == 0
+    }
+
+    fn set_free(&self, task: usize) {
+        // Release: nobody is on the stack any more.
+        self.all.tasks[task].used.store(FREE, Release);
     }
 
     /// Whether a wakeup was there. Nobody but the task itself makes them fewer.
