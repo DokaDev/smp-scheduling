@@ -18,18 +18,33 @@ use crate::{apic, run, wake};
 /// The shortest turn is 50 us. Clocks that are further apart than this all the time are not one clock.
 const MOST_APART_US: u64 = 10;
 
+pub struct Apart {
+    /// The largest difference that one of them can have, in steps of the time stamp counter.
+    pub most: u64,
+    /// Whether that is little, and all went on evenly.
+    pub is_good: bool,
+}
+
 /// Alternately the first CPU looks at its clock, the other one at its own, and the first one again. The
 /// look of the other one lies between the two, so each round limits the difference on both sides. Of all
-/// rounds the tightest limits count. Called by the first CPU, with interrupts off.
-pub fn compare() -> bool {
-    let mut good = true;
+/// rounds the tightest limits count. Called by the first CPU, with interrupts off. Prints a line for each if it
+/// `says` so.
+pub fn compare(says: bool) -> Apart {
+    let mut all = Apart {
+        most: 0,
+        is_good: true,
+    };
     for other in 1..wake::there() {
         let [low, high] = compare_with(other);
         // In steps the other clock is at least `low` and at most `high` before the first one. If no number
         // is left, one of them did not go on evenly meanwhile.
         let most = low.unsigned_abs().max(high.unsigned_abs());
         let is_good = low <= high && most <= apic::from_us(MOST_APART_US);
-        good &= is_good;
+        all.is_good &= is_good;
+        all.most = all.most.max(most);
+        if !says {
+            continue;
+        }
         println!(
             "CLOCKS cpu={other} ahead_of_the_first_by_ns={}..{} {}",
             in_ns(low),
@@ -37,12 +52,11 @@ pub fn compare() -> bool {
             if is_good { "ok" } else { "NOT_EXPECTED" }
         );
     }
-    good
+    all
 }
 
 fn in_ns(steps: i64) -> i64 {
-    let ns = apic::to_us(steps.unsigned_abs() * 1000) as i64;
-    ns * steps.signum()
+    apic::to_ns(steps.unsigned_abs()) as i64 * steps.signum()
 }
 
 fn compare_with(other: usize) -> [i64; 2] {

@@ -225,15 +225,17 @@ fn ends<W: Sharing>(tries: &mut Tries, cpus: usize, sleeps: bool) {
     });
     let [came_before, wrong] = [came_before, wrong].map(AtomicU64::into_inner);
     print!(
-        "ENDS way={} sleeps={sleeps} cpus={cpus} ended={} moves={} rounds={ROUNDS} \
+        "ENDS way={} sleeps={sleeps} cpus={cpus} ended={} turns={} moves={} rounds={ROUNDS} \
          came_before={came_before} wrong={wrong}",
         W::NAME,
         ran.ended,
+        ran.turns,
         ran.moves,
     );
     let both_sides = (ROUNDS / 10..ROUNDS - ROUNDS / 10).contains(&came_before);
     let meets = if sleeps { came_before > 0 } else { both_sides };
-    tries.ends(ran.ended == 2 && meets && wrong == 0);
+    // Each task that had the second number had a turn, and the first one.
+    tries.ends(ran.ended == 2 && meets && wrong == 0 && ran.turns > ROUNDS);
 }
 
 /// One task, and all other CPUs have nothing to do.

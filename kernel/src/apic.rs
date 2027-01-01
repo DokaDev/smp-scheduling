@@ -7,19 +7,20 @@
 use core::arch::asm;
 use core::arch::x86_64::__cpuid;
 use core::sync::atomic::{
-    AtomicPtr, AtomicU64,
+    AtomicBool, AtomicPtr, AtomicU64,
     Ordering::{Acquire, Relaxed, Release},
 };
 
-use crate::cpu::{self, CPUS, MOST, read, write};
+use crate::cpu::{self, CPUS, InterruptsOff, MOST, read, write};
 use crate::exceptions::{interrupt_entry, set_handler};
 use crate::machine::{self, out8};
 use crate::report::{self, Limit};
-use crate::tasks;
+use crate::{run, tasks, wake};
 
 /// Vectors. The old controller gets 0x20 to 0x2f.
 pub const TIMER: u64 = 0x40;
 const CALL: u64 = 0x41;
+const MESSAGE: u64 = 0x42;
 const SPURIOUS: u64 = 0xff;
 const OLD: u8 = 0x20;
 
@@ -73,6 +74,7 @@ static NOBODY_ASKED: AtomicU64 = AtomicU64::new(0);
 
 interrupt_entry!(timer_entry, timer);
 interrupt_entry!(call_entry, call);
+interrupt_entry!(message_entry, message);
 
 /// Of the first CPU, before the others start. Interrupts stay off.
 pub fn start() {
@@ -87,6 +89,7 @@ pub fn start() {
     }
     set_handler(TIMER, timer_entry);
     set_handler(CALL, call_entry);
+    set_handler(MESSAGE, message_entry);
     // SAFETY: nothing else uses the old controller, interrupts are off, and the two vectors at which it
     // can still raise its line 7 with all lines masked have gates.
     unsafe { move_old_controller() };
@@ -171,7 +174,8 @@ const fn apart(one: u64, other: u64) -> u64 {
 }
 
 /// The steps of the time stamp counter and of the timer in 50 ms, and how close they are known: the clock by its
-/// bounds, and the timer beside it by the time that the readings took.
+/// bounds, and the timer beside it by the time that the readings took. The larger one of the two is a bound for
+/// the clock. For the timer both errors add up: half of the bounds, and the longer reading.
 fn measure_once() -> ([u64; 2], u64) {
     let ([least, most], [clock_beside, timer], readings) = while_counting(machine::over_50_ms);
     let clock = least.midpoint(most);
@@ -228,6 +232,10 @@ pub fn from_us(microseconds: u64) -> u64 {
     scale(microseconds, STEPS[0].load(Relaxed), MEASURED_MS * 1000)
 }
 
+pub fn to_ns(steps: u64) -> u64 {
+    scale(steps, MEASURED_MS * 1_000_000, STEPS[0].load(Relaxed))
+}
+
 pub fn to_us(steps: u64) -> u64 {
     scale(steps, MEASURED_MS * 1000, STEPS[0].load(Relaxed))
 }
@@ -244,6 +252,7 @@ pub fn set_timer(time: u64) {
     let now = cpu::now();
     let steps = time.saturating_sub(now);
     own.timer_steps.store(steps, Relaxed);
+    add(&own.timers_set, 1);
     let in_a_row = match steps {
         0 => own.set_too_late.load(Relaxed) + 1,
         _ => 0,
@@ -298,6 +307,8 @@ pub fn timer_came(rip: u64) -> Option<(u64, u64)> {
     if was_set > 0 && own.set_too_late.load(Relaxed) == 0 {
         let late = now.saturating_sub(was_set);
         own.timer_late.fetch_max(late, Relaxed);
+        add(&own.timers_late, late);
+        add(&own.timers_in_time, 1);
         // By more than a hundredth of the time it was set to.
         let is_early = was_set.saturating_sub(now) * 100 > own.timer_steps.load(Relaxed);
         own.timers_early.fetch_add(u64::from(is_early), Relaxed);
@@ -362,6 +373,73 @@ extern "C" fn call(rip: u64) {
     received.store(received.load(Relaxed) + 1, Relaxed);
 }
 
+/// When the last message of the second vector came to this CPU, by its clock.
+#[repr(align(128))]
+struct Came(AtomicU64);
+static MESSAGE_CAME: [Came; MOST] = [const { Came(AtomicU64::new(0)) }; MOST];
+
+/// Of the second vector. It says when it came, and nothing else is asked with it. So the clock comes first, and the
+/// end of the interrupt last, which leaves the virtual machine.
+extern "C" fn message(rip: u64) {
+    let now = cpu::now();
+    let own = cpu::this();
+    add(&own.received, 1);
+    MESSAGE_CAME[own.number()].0.store(now, Release);
+    tasks::interrupt_came(rip);
+    end_of_interrupt();
+}
+
+/// Some messages of the second vector to each other CPU: each of them has to come once. Called by the first CPU,
+/// with interrupts off.
+pub fn do_messages_come() -> bool {
+    const ROUNDS: u64 = 10;
+    const LIMIT_US: u64 = 1_000_000;
+
+    let received = AtomicU64::new(0);
+    for other in &CPUS[1..wake::there()] {
+        let number = other.number();
+        let is_over = AtomicBool::new(false);
+        run::on(&[0, number], "messages", LIMIT_US, &|place| {
+            if place == 1 {
+                // Interrupts are on.
+                while !is_over.load(Acquire) {
+                    core::hint::spin_loop();
+                }
+                return;
+            }
+            let before = other.received.load(Relaxed);
+            for _ in 0..ROUNDS {
+                let last = message_came_at(number);
+                send_message(number);
+                while message_came_at(number) == last {
+                    core::hint::spin_loop();
+                }
+            }
+            let its = other.received.load(Relaxed) - before;
+            received.fetch_add(its, Relaxed);
+            is_over.store(true, Release);
+        });
+    }
+    let sent = ROUNDS * (wake::there() as u64 - 1);
+    let received = received.into_inner();
+    let good = received == sent;
+    println!(
+        "MESSAGES_OF_THE_SECOND_VECTOR sent={sent} received={received} {}",
+        if good { "ok" } else { "NOT_EXPECTED" }
+    );
+    good
+}
+
+/// Who sees the time also sees the message in `received`.
+pub fn message_came_at(cpu: usize) -> u64 {
+    MESSAGE_CAME[cpu].0.load(Acquire)
+}
+
+/// Of a counter that only this CPU writes.
+fn add(counter: &AtomicU64, more: u64) {
+    counter.store(counter.load(Relaxed) + more, Relaxed);
+}
+
 /// For a report: what only this CPU can read. Which of the interrupts of the timer and of messages wait to
 /// be taken, which are in service (bit 0 and bit 1), and what is left of the count of the timer. 0 is a timer
 /// that does not run.
@@ -422,6 +500,18 @@ pub fn stop_one(id: u32) {
 
 /// The CPU with this number stops to halt. Interrupts are off.
 pub fn call_one(cpu: usize) {
+    CPUS[cpu].calls.fetch_add(1, Release);
+    send_one(cpu, CALL);
+}
+
+/// See `message`. For measuring how long it takes.
+pub fn send_message(cpu: usize) {
+    let _off = InterruptsOff::new();
+    send_one(cpu, MESSAGE);
+}
+
+/// Both vectors count for the same limit.
+fn send_one(cpu: usize, vector: u64) {
     let sent = &cpu::this().sent;
     let count = sent.load(Relaxed) + 1;
     sent.store(count, Relaxed);
@@ -429,8 +519,7 @@ pub fn call_one(cpu: usize) {
         let all = sent_count();
         assert!(all <= MOST_SENT.load(Relaxed), "{all} messages were sent");
     }
-    CPUS[cpu].calls.fetch_add(1, Release);
-    send(u64::from(CPUS[cpu].id.load(Relaxed)) << 32 | CALL);
+    send(u64::from(CPUS[cpu].id.load(Relaxed)) << 32 | vector);
 }
 
 /// Of all CPUs. Exact when they do nothing any more.
@@ -453,11 +542,28 @@ pub fn timers_of(cpu: usize) -> u64 {
     CPUS[cpu].timers.load(Relaxed)
 }
 
-/// How often a timer came before its time, of all CPUs, and how often it came at all. Some of that is right: one
-/// that has come while interrupts are off is taken later, and by then the timer may be set to another time.
-pub fn early_timers() -> [u64; 2] {
+/// Of the timers of all CPUs, since the start.
+pub struct Timers {
+    pub set: u64,
+    pub came: u64,
+    /// How often one came before its time. Some of that is right: one that has come while interrupts are off is
+    /// taken later, and by then the timer may be set to another time.
+    pub early: u64,
+    /// How late all those together came whose time had not passed when they were set, in steps of the time stamp
+    /// counter, and how many they were.
+    pub late: u64,
+    pub in_time: u64,
+}
+
+pub fn timers() -> Timers {
     let all = |of: fn(&cpu::Cpu) -> &AtomicU64| CPUS.iter().map(|cpu| of(cpu).load(Relaxed)).sum();
-    [all(|cpu| &cpu.timers_early), all(|cpu| &cpu.timers)]
+    Timers {
+        set: all(|cpu| &cpu.timers_set),
+        came: all(|cpu| &cpu.timers),
+        early: all(|cpu| &cpu.timers_early),
+        late: all(|cpu| &cpu.timers_late),
+        in_time: all(|cpu| &cpu.timers_in_time),
+    }
 }
 
 /// The longest row of times that had passed when a CPU set its timer to them.

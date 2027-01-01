@@ -301,7 +301,11 @@ fn two_wake(tries: &mut Tries) {
             }
             let begin = cpu::now();
             while slept.load(Acquire) < 2 * place {
-                if cpu::now() - begin > apic::from_us(50_000) && (0..3).any(tasks::halts_uncalled) {
+                if cpu::now() - begin > apic::from_us(50_000)
+                    && (0..3).any(tasks::halts_uncalled)
+                    // This CPU can have been away since it looked for that, and after it they halt again.
+                    && slept.load(Acquire) < 2 * place
+                {
                     WRONG_AT.store(place, Relaxed);
                     tasks::call_all_others();
                     return;
@@ -520,7 +524,8 @@ fn stop_everywhere<W: Sharing>(
         let [mut is_late, mut is_lost] = [false; 2];
         while !is_back() {
             if !is_lost && cpu::now() - begin > limit {
-                if !tasks::runs(other) && (0..cpus).any(tasks::halts_uncalled) {
+                // The last look is for a CPU that was away since the one before, and the other one is back.
+                if !tasks::runs(other) && (0..cpus).any(tasks::halts_uncalled) && !is_back() {
                     is_lost = true;
                     WRONG_AT.store(place, Relaxed);
                     (parts.rescue)();

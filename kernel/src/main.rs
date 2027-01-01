@@ -66,15 +66,31 @@ extern "C" fn main(info: *const BootInfo) -> ! {
     let woken = wake::all(info);
     let mut good = wake::print(&woken);
     on_purpose(info);
-    good &= clocks::compare();
+    let apart = clocks::compare(true);
+    good &= apart.is_good;
+    good &= apic::do_messages_come();
     // With KVM nothing is tried on CPUs that are not what they should be.
     if !cfg!(feature = "wake") && (good || cpu::is_emulated()) {
         good &= tries::all();
     }
     good &= wake::nobody_came_late(&woken);
+    // With KVM a clock can be ahead after a halt, see `clocks`. So that is printed only.
+    println!(
+        "APART before_ns={} after_ns={}",
+        apic::to_ns(apart.most),
+        apic::to_ns(clocks::compare(false).most)
+    );
     good &= apic::are_rates_right();
-    let [early, timers] = apic::early_timers();
-    println!("TIMERS {timers} before_their_time={early}");
+    let timers = apic::timers();
+    println!(
+        "TIMERS {} before_their_time={} set={} late_on_average_ns={}",
+        timers.came,
+        timers.early,
+        timers.set,
+        apic::to_ns(timers.late) / timers.in_time.max(1)
+    );
+    // Each comes once at most for each time that it was set.
+    good &= timers.came <= timers.set;
     println!(
         "KERNEL_END good={good} messages={} most_timers_of_a_cpu={} most_times_passed_in_a_row={} \
          interrupts_nobody_asked_for={}",

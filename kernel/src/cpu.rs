@@ -64,6 +64,8 @@ pub struct Cpu {
     /// How long that was then, and how often it came sooner.
     pub timer_steps: AtomicU64,
     pub timers_early: AtomicU64,
+    /// How often it has set it.
+    pub timers_set: AtomicU64,
     /// How often its timer came, how often before `counted_since`, and how often in a row it was set to a
     /// time that had passed.
     pub timers: AtomicU64,
@@ -73,6 +75,9 @@ pub struct Cpu {
     pub most_too_late: AtomicU64,
     /// How late its timer came at most, if the time had not passed when it was set. See `apic::latest_timer`.
     pub timer_late: AtomicU64,
+    /// How late all of these together came, and how many they were.
+    pub timers_late: AtomicU64,
+    pub timers_in_time: AtomicU64,
     /// How often others have called it, which they count before they send the message, and how often of that
     /// it has seen. Two messages can become one.
     pub calls: AtomicU64,
@@ -133,12 +138,15 @@ impl Cpu {
             timer_set: AtomicU64::new(0),
             timer_steps: AtomicU64::new(0),
             timers_early: AtomicU64::new(0),
+            timers_set: AtomicU64::new(0),
             timers: AtomicU64::new(0),
             timers_before: AtomicU64::new(0),
             counted_since: AtomicU64::new(0),
             set_too_late: AtomicU64::new(0),
             most_too_late: AtomicU64::new(0),
             timer_late: AtomicU64::new(0),
+            timers_late: AtomicU64::new(0),
+            timers_in_time: AtomicU64::new(0),
             calls: AtomicU64::new(0),
             calls_seen: AtomicU64::new(0),
             sent: AtomicU64::new(0),

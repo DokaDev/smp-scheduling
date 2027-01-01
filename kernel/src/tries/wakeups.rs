@@ -125,13 +125,14 @@ pub fn waker_goes_on<W: Sharing>(
     let meeting = Meeting::new();
     let answered = [const { AtomicU64::new(0) }; cpu::MOST];
     let answered = &answered[..sleepers];
+    let all_answered = |round| answered.iter().all(|last| last.load(Acquire) == round);
     let steps = [const { AtomicU64::new(0) }; cpu::MOST];
     let [asked, rounds, needed, lay, late] = [const { AtomicU64::new(0) }; 5];
     let [latest, its_step] = [const { AtomicU64::new(0) }; 2];
     let before = apic::sent_count();
     tasks::on::<W>(cpus, cpus, "waker_goes_on", LIMIT_US, NO_END, &|task| {
         if task > sleepers {
-            while answered[0].load(Relaxed) != most {
+            while !all_answered(most) {
                 core::hint::spin_loop();
             }
             return;
@@ -143,6 +144,11 @@ pub fn waker_goes_on<W: Sharing>(
                 steps[task].store(tasks::longest_step(), Relaxed);
                 answered[task - 1].store(round, Release);
                 if round == most {
+                    // Like in the other rounds. Otherwise this CPU halts, and nobody has called it, while
+                    // another answer is only late.
+                    while !all_answered(most) {
+                        core::hint::spin_loop();
+                    }
                     return;
                 }
                 meeting.follows_and(round, tasks::gets_on);
@@ -174,11 +180,12 @@ pub fn waker_goes_on<W: Sharing>(
             let [mut is_late, mut has_called_all] = [false; 2];
             tasks::longest_step();
             let mut looks = 0;
-            while !answered.iter().all(|last| last.load(Acquire) == round) {
+            while !all_answered(round) {
                 looks += 1;
                 run::looked(round, looks);
                 if !has_called_all && cpu::now() - begin > apic::from_us(NO_ANSWER_US) {
-                    if (0..cpus).any(tasks::halts_uncalled) {
+                    // And still no answer: this CPU can have been away since it looked for that.
+                    if (0..cpus).any(tasks::halts_uncalled) && !all_answered(round) {
                         has_called_all = true;
                         lay.fetch_add(1, Relaxed);
                         tasks::call_all_others();
@@ -308,7 +315,8 @@ pub fn gives_up<W: Sharing>(tries: &mut Tries, ends: bool) {
             let mut is_late = false;
             while third.load(Acquire) < round {
                 if !is_late && cpu::now() - begin > apic::from_us(NO_ANSWER_US) {
-                    if tasks::halts_uncalled(other) {
+                    // And still no answer, as in `waker_goes_on`: after it that CPU halts again.
+                    if tasks::halts_uncalled(other) && third.load(Acquire) < round {
                         lay.fetch_add(1, Relaxed);
                         break;
                     }
@@ -421,7 +429,7 @@ fn looks_and_notes(tries: &mut Tries, cpus: usize, pairs: usize, waits: Waits) {
 
     /// On few CPUs all rounds took 15 s once, without a single answer that was late.
     const ENOUGH_US: u64 = 1_000_000;
-    /// Of all pairs together. The one that has to go wrong goes on until it has, for which it needed 566 at
+    /// Of all pairs together. The one that has to go wrong goes on until it has, for which it needed 868 at
     /// most.
     const LEAST_ROUNDS: u64 = 4000;
 
@@ -473,7 +481,9 @@ fn looks_and_notes(tries: &mut Tries, cpus: usize, pairs: usize, waits: Waits) {
             let has_answered = || pair.answered.load(Acquire) >= 2 * round;
             while !has_answered() {
                 if !is_lost && cpu::now() - begin > apic::from_us(NO_ANSWER_US) {
-                    if nobody_called && tasks::halts_uncalled(tasks::cpu_of(waiting)) {
+                    // And still no answer, as in `waker_goes_on`: after the last round its CPU halts.
+                    let halts = || tasks::halts_uncalled(tasks::cpu_of(waiting));
+                    if nobody_called && halts() && !has_answered() {
                         is_lost = true;
                         lost.fetch_add(1, Relaxed);
                         tasks::act::<OneQueue>(|me| pair.list.wake_first(me));
