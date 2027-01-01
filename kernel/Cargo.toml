@@ -19,6 +19,9 @@ page-fault = []
 overflow = []
 reports = []
 too-long = []
+task-overflow = []
+task-too-long = []
+all-wait = []
 
 # There is no test harness without an operating system.
 [[bin]]

@@ -11,8 +11,10 @@
 
 use core::cell::UnsafeCell;
 use core::marker::PhantomData;
+use core::panic::Location;
+use core::ptr::null_mut;
 use core::sync::atomic::{
-    AtomicBool, AtomicU64, AtomicUsize,
+    AtomicBool, AtomicPtr, AtomicU64, AtomicUsize,
     Ordering::{AcqRel, Acquire, Relaxed, Release},
 };
 
@@ -25,7 +27,7 @@ use crate::cpu::{self, CPUS, Cpu, InterruptsOff, MOST, Wait};
 use crate::exceptions::{interrupt_entry, set_handler};
 use crate::stacks::Stack;
 use crate::switch::{first, switch};
-use crate::{apic, run};
+use crate::{apic, report, run};
 
 pub const TASKS: usize = 32;
 
@@ -163,7 +165,12 @@ struct Task {
     cuts: AtomicU64,
     shortest_cut: AtomicU64,
     has_ended: AtomicBool,
+    /// For the report: how it lost the CPU last, and the place in the code. Null as long as it has not.
+    lost_by: AtomicUsize,
+    lost_at: AtomicPtr<Location<'static>>,
 }
+
+const LOST_BY: [&str; 4] = ["giving_up", "cut_off", "sleeping", "sleeping_until"];
 
 static OF_TASKS: [Task; TASKS] = [const {
     Task {
@@ -174,6 +181,8 @@ static OF_TASKS: [Task; TASKS] = [const {
         cuts: AtomicU64::new(0),
         shortest_cut: AtomicU64::new(0),
         has_ended: AtomicBool::new(false),
+        lost_by: AtomicUsize::new(0),
+        lost_at: AtomicPtr::new(null_mut()),
     }
 }; TASKS];
 
@@ -225,6 +234,8 @@ pub fn interrupt_at(time: u64) {
 static TAKE_PART: AtomicUsize = AtomicUsize::new(0);
 static STARTED: AtomicUsize = AtomicUsize::new(0);
 static LEFT: AtomicUsize = AtomicUsize::new(0);
+/// How many CPUs have halted and have no timer set that could wake a task.
+static WAIT_FOR_OTHERS: AtomicUsize = AtomicUsize::new(0);
 
 /// A turn that does not end before the task gives up.
 pub const NO_END: u64 = u64::MAX;
@@ -311,6 +322,7 @@ pub fn on<W: Sharing>(
             }
             task.shortest_cut.store(u64::MAX, Relaxed);
             task.has_ended.store(false, Relaxed);
+            task.lost_at.store(null_mut(), Relaxed);
             let calls = me.start(number, number % cpus);
             assert!(calls.is_empty(), "a CPU has halted before the start");
             calls
@@ -366,15 +378,30 @@ fn until_all_ended<W: Sharing>() {
             break;
         }
         let mut halts = false;
+        let mut waits_for_others = false;
         act::<W>(|me| {
             halts = me.about_to_halt();
-            timer_at_the_latest(own, due(me));
+            let due = due(me);
+            waits_for_others = due == u64::MAX && interval == 0;
+            timer_at_the_latest(own, due);
             Calls::NOBODY
         });
         if halts {
             add_one(&own.tasks.halts);
             own.waits(Wait::Work, 0);
+            if waits_for_others {
+                // A CPU that puts a task into the queue looks there again before it halts. So if all have
+                // halted nothing is in it, and nobody is left who could wake a task.
+                let halted = WAIT_FOR_OTHERS.fetch_add(1, AcqRel) + 1;
+                let left = LEFT.load(Relaxed);
+                if halted == TAKE_PART.load(Relaxed) && left > 0 {
+                    report::all_wait(left);
+                }
+            }
             W::HALT();
+            if waits_for_others {
+                WAIT_FOR_OTHERS.fetch_sub(1, AcqRel);
+            }
             own.waits(Wait::Nothing, 0);
         }
     }
@@ -395,6 +422,7 @@ pub fn act<W: Sharing>(what: impl FnOnce(&Me<'_, W>) -> Calls) {
 
 /// Gives the CPU to the next task, or to the main stack if there is none. Comes back when the caller has
 /// its next turn, perhaps on another CPU: what was asked of the CPU before this does not hold after it.
+#[track_caller]
 fn change<W: Sharing>(why: Why, cut: bool) {
     // SAFETY: both go to `switch`, as they are.
     unsafe { change_by::<W>(why, cut, |save, load| switch(save, load)) };
@@ -403,6 +431,7 @@ fn change<W: Sharing>(why: Why, cut: bool) {
 /// # Safety
 /// `call` passes both to `switch`, once.
 #[inline(always)]
+#[track_caller]
 unsafe fn change_by<W: Sharing>(why: Why, cut: bool, call: impl FnOnce(*mut u64, u64)) {
     let _off = InterruptsOff::new();
     let cpu = cpu::this();
@@ -429,6 +458,16 @@ unsafe fn change_by<W: Sharing>(why: Why, cut: bool, call: impl FnOnce(*mut u64,
         Next::Nothing => MAIN,
     };
     let from = own.running.load(Relaxed);
+    if from != MAIN {
+        let lost_by = match why {
+            Why::SleepsUntil(_) => 3,
+            Why::Sleeps => 2,
+            _ => usize::from(cut),
+        };
+        let at = core::ptr::from_ref(Location::caller()).cast_mut();
+        OF_TASKS[from].lost_by.store(lost_by, Relaxed);
+        OF_TASKS[from].lost_at.store(at, Relaxed);
+    }
     if cut {
         let task = &OF_TASKS[from];
         let length = now - own.began.load(Relaxed);
@@ -592,16 +631,19 @@ pub fn call_all_others() {
 }
 
 /// The next task has its turn, and this one is behind all that are ready.
+#[track_caller]
 pub fn give_up<W: Sharing>() {
     change::<W>(Why::GivesUp, false);
 }
 
 /// Comes back after the next `wake` for this task, or at once if there was one since the last sleep.
+#[track_caller]
 pub fn sleep<W: Sharing>() {
     change::<W>(Why::Sleeps, false);
 }
 
 /// Comes back at this time or later. Nobody else wakes the task meanwhile.
+#[track_caller]
 pub fn sleep_until<W: Sharing>(time: u64) {
     change::<W>(Why::SleepsUntil(time as usize), false);
 }
@@ -616,6 +658,7 @@ pub fn wake<W: Sharing>(task: usize) {
 ///
 /// # Safety
 /// `call` passes both to `switch`, once.
+#[track_caller]
 pub unsafe fn give_up_by<W: Sharing>(call: impl FnOnce(*mut u64, u64)) {
     // SAFETY: the caller answers for it.
     unsafe { change_by::<W>(Why::GivesUp, false, call) };
@@ -637,12 +680,22 @@ pub fn print() {
             (_, true) => "runs",
             _ => "does_not_run",
         };
-        println!(
+        print!(
             "TASK {number} {state} cpu={} turns={} moves={} cuts={}",
             task.cpu.load(Relaxed),
             task.turns.load(Relaxed),
             task.moves.load(Relaxed),
             task.cuts.load(Relaxed),
         );
+        // SAFETY: null, or from a reference that is good for ever.
+        let lost_at = unsafe { task.lost_at.load(Relaxed).as_ref() };
+        if let (Some(at), false) = (lost_at, state == "ended") {
+            let how = LOST_BY[task.lost_by.load(Relaxed)];
+            print!(" lost_cpu_by={how}");
+            if how != "cut_off" {
+                print!(" at={at}");
+            }
+        }
+        println!();
     }
 }

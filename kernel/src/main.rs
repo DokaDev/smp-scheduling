@@ -23,6 +23,7 @@ mod wake;
 use core::arch::naked_asm;
 
 use boot_info::BootInfo;
+use smp_scheduling::way::OneQueue;
 use stacks::{STACKS, STRIDE};
 
 /// Leaves the stack of the loader, which has no guard page. BootInfo stays in `rdi`.
@@ -116,4 +117,54 @@ fn on_purpose(info: &BootInfo) {
             }
         });
     }
+    if cfg!(feature = "task-overflow") {
+        // On another CPU than the one it began on.
+        const OVERFLOWS: usize = 3;
+        assert!(wake::there() > 1, "a run for two CPUs or more");
+        let stack = stacks::Stack::Task(OVERFLOWS);
+        report::expect(exceptions::DOUBLE_FAULT, stack.guard(), 1);
+        with_tasks("task_overflow", &|task| {
+            let began_on = cpu::this().number();
+            loop {
+                tasks::give_up::<OneQueue>();
+                let now_on = cpu::this().number();
+                if task == OVERFLOWS && now_on != began_on {
+                    println!("OVERFLOWS task={task} began_on={began_on} now_on={now_on}");
+                    stacks::fill(0);
+                }
+            }
+        });
+    }
+    if cfg!(feature = "task-too-long") {
+        // No CPU is back, and each has a timer that says so.
+        report::expect(report::TOO_LONG, 0..1, 1);
+        with_tasks("task_too_long", &|task| match task {
+            3 => loop {
+                core::hint::spin_loop();
+            },
+            5 => tasks::sleep::<OneQueue>(),
+            _ => tasks::give_up::<OneQueue>(),
+        });
+    }
+    if cfg!(feature = "all-wait") {
+        report::expect(report::ALL_WAIT, 2..3, 1);
+        with_tasks("all_wait", &|task| {
+            // Each of the two waits before it does what the other one waits for.
+            if let 3 | 5 = task {
+                tasks::sleep::<OneQueue>();
+                tasks::wake::<OneQueue>(8 - task);
+            }
+        });
+    }
+}
+
+fn with_tasks(name: &'static str, work: &(dyn Fn(usize) + Sync)) {
+    tasks::on::<OneQueue>(
+        wake::there(),
+        tasks::TASKS,
+        name,
+        500_000,
+        tasks::NO_END,
+        work,
+    );
 }

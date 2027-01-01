@@ -25,6 +25,8 @@ static EXPECTED: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 
 /// Stands for a vector in `expect`. The address is then the number of CPUs that are back.
 pub const TOO_LONG: u64 = 256;
+/// The same. The address is then the number of tasks that have not ended.
+pub const ALL_WAIT: u64 = 257;
 
 /// From now on this exception, with an address in this range, is what the run is made for, and at least
 /// so many CPUs have to report it.
@@ -194,6 +196,21 @@ pub fn too_long(rip: u64) -> ! {
             run::name(),
             run::ready(),
             run::back(),
+        )
+    })
+}
+
+/// All CPUs have halted, tasks are left, and nothing will wake one of them any more.
+pub fn all_wait(left: usize) -> ! {
+    let own = cpu::this();
+    own.expected
+        .store(is_expected(ALL_WAIT, left as u64), Relaxed);
+    end(|text| {
+        writeln!(
+            text,
+            "ALL_WAIT cpu={} run={} tasks_left={left}",
+            own.number(),
+            run::name()
         )
     })
 }

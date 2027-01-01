@@ -8,6 +8,9 @@
 #     overflow        the stack of the last CPU runs over its end: a double fault, and the report names the stack
 #     reports         all CPUs have a page fault at the same moment, and every report that has begun comes out whole
 #     too-long        the last CPU does not come back, and the report says which one that is
+#     task-overflow   a task runs over the end of its stack, on another CPU than the one it began on
+#     task-too-long   one task loops and one sleeps for good: the report says where both are
+#     all-wait        two tasks wait for each other. That is seen when the last CPU halts, not at the end of the time
 # Runs on the host. Exit status 0 only if the kernel reported success and has found as many CPUs as the
 # machine has. It has room for 8, others are counted and stopped. Leaves build/kernel/boot.log.
 # BUILD=no        starts what was built before

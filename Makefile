@@ -2,7 +2,7 @@
 .PHONY: check check-library check-kernel test boot clean
 
 # Each ends in a report of the kernel that is made for it.
-REPORTS = page-fault overflow reports too-long
+REPORTS = page-fault overflow reports too-long task-overflow task-too-long all-wait
 RUNS = wake $(REPORTS)
 
 # Everything except the boot. The two parts do not depend on each other: make -j2 check.
