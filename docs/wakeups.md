@@ -1,7 +1,7 @@
 <!-- SPDX-License-Identifier: GPL-2.0-or-later -->
 # Wakeups: messages between CPUs, halting, and how a wakeup is lost
 
-Read in manuals, source and one paper, retrieved 2026-12-26 to 2027-01-01. Nothing here was tried or measured on a machine. What already stands in the notes on [memory order](https://github.com/DokaDev/smp-locks/blob/main/docs/memory-order.md) and on the [rules of one CPU](https://github.com/DokaDev/context-switching/blob/main/docs/cpu-rules.md) is linked and not repeated.
+Read in manuals, source and one paper, retrieved 2026-12-26 to 2027-01-01. Nothing here was tried or measured on a machine, except what is marked as seen in "A lost wakeup that looks only slow". What already stands in the notes on [memory order](https://github.com/DokaDev/smp-locks/blob/main/docs/memory-order.md) and on the [rules of one CPU](https://github.com/DokaDev/context-switching/blob/main/docs/cpu-rules.md) is linked and not repeated.
 
 | Short | Source |
 |---|---|
@@ -132,6 +132,27 @@ A message is needed only if the other CPU would not look by itself. Cases in whi
 | a message is already on its way | the one that comes finds all the work. Whoever sends has to take the note "on its way" by an exchange or under a lock, the handler clears it before it looks | [sched_ule.c L1243-L1285](https://github.com/freebsd/freebsd-src/blob/fb182ea22705860dd1e33f7b58bb8432f316754d/sys/kern/sched_ule.c#L1243-L1285), [kern_runq.c L386-L406](https://github.com/NetBSD/src/blob/ae3977aefbbf62170a34f30e686fd2e55e8def32/sys/kern/kern_runq.c#L386-L406) |
 | the queue was not empty | whoever made it not empty has already sent one | [schedule.cpp L189-L217](https://github.com/managarm/managarm/blob/b7adf58e0ec9b2414070210c2c7cd94c4c9af220/kernel/thor/generic/schedule.cpp#L189-L217) |
 | the CPU runs something at least as important | it looks when the turn is over | [kern_sched.c L273-L304](https://github.com/openbsd/src/blob/c6238d555598004b4dd9a7b5bae513f71b0019ae/sys/kern/kern_sched.c#L273-L304), [tcb.c L442-L461](https://github.com/seL4/seL4/blob/8ba0f98b6fd20a74b8eae9cf8ce9eee3d91c291d/src/object/tcb.c#L442-L461) |
+
+### A lost wakeup that looks only slow
+
+A lost message does not have to show as a hang. Whatever interrupt comes next ends the halt, the CPU looks again and takes what has lain there. If nothing else comes, it is its own timer. The count of that timer has 32 bits (Intel 3A §13.5.4), and one step is 1 ns in the virtual machines used here ([lapic.h L21](https://github.com/torvalds/linux/blob/a79543c10b2022bbe6bc557a4c2f945f3b959e9e/arch/x86/kvm/lapic.h#L21), without KVM the same was counted). So a CPU that halts with its timer set far ahead wakes after 4.29 s at the latest. A kernel that loses wakeups can look only slow, and a limit of 20 s for a whole try is not reached by a few losses.
+
+Seen in the test kernel, with mistakes put in on purpose, without KVM:
+
+- The messages of the scheduler to the second of 4 CPUs were not sent. Four tasks that wake each other in pairs, on two CPUs, did all their 800 wakeups and ended, in 12.9 s. Without the mistake it was 7 to 86 ms in 133 boots, with and without KVM. The CPU halted for up to 4,289 ms beside a task that was ready. That was the only thing that failed the try: it looks for such halts, with a limit of 500 ms.
+- One message in eight was not sent, 3 CPUs. Two tasks that wait for one lock, 20 rounds, took 8,648 ms. Without the mistake it was 15 to 66 ms in seven boots. The try said "as expected": all rounds were done, and it did not look at the time. Two waits of 4.29 s would fit, which was not looked at more closely.
+
+What follows for tests:
+
+- Look at the time. Each try has a limit of its own, below the longest halt. To see a halt beside a ready task it has to be known since when the task is ready, also if it was woken through a lock or a list.
+- Or look for the mark that the loss leaves: a CPU that halts, has handled every message sent to it, and is not noted as one that has nothing to do. Nobody will call it. In a right kernel that lasts only for a moment, so one has to look again after a while. Read from the code, not tried yet.
+- Conclusion: a tick on CPUs that halt makes such a loss shorter, and harder to find.
+
+None of the places read in other kernels says that it is there against lost messages. Three that limit a halt, or seem to:
+
+- FreeBSD: a CPU without work sets its timer at most about a second ahead, also if nothing is due ([kern_clocksource.c L228-L261](https://github.com/freebsd/freebsd-src/blob/fb182ea22705860dd1e33f7b58bb8432f316754d/sys/kern/kern_clocksource.c#L228-L261), [L752-L783](https://github.com/freebsd/freebsd-src/blob/fb182ea22705860dd1e33f7b58bb8432f316754d/sys/kern/kern_clocksource.c#L752-L783)), and looks at the length of its queue after each halt ([sched_ule.c L3192-L3271](https://github.com/freebsd/freebsd-src/blob/fb182ea22705860dd1e33f7b58bb8432f316754d/sys/kern/sched_ule.c#L3192-L3271)). Conclusion: a lost message costs about a second there at most.
+- Linux: only the CPU that kept the time last has such a limit, the others halt until something is due ([tick-sched.c L894-L913](https://github.com/torvalds/linux/blob/a79543c10b2022bbe6bc557a4c2f945f3b959e9e/kernel/time/tick-sched.c#L894-L913)). After a halt the loop asks for the flag "choose again", not for the queue ([idle.c L309](https://github.com/torvalds/linux/blob/a79543c10b2022bbe6bc557a4c2f945f3b959e9e/kernel/sched/idle.c#L309)).
+- seL4 without the newer scheduler: a tick on an idle CPU too. But it counts only the turn of a thread that runs, and the queues are looked at only if a new choice was asked for: [thread.c L372-L379](https://github.com/seL4/seL4/blob/8ba0f98b6fd20a74b8eae9cf8ce9eee3d91c291d/src/kernel/thread.c#L372-L379), [L676-L700](https://github.com/seL4/seL4/blob/8ba0f98b6fd20a74b8eae9cf8ce9eee3d91c291d/src/kernel/thread.c#L676-L700). Conclusion: with one domain this tick does not find a thread that lies there.
 
 ## Woken before the registers are saved
 
