@@ -8,6 +8,7 @@
 //! `<way> <seed>` runs one sequence and prints it.
 
 mod model;
+mod random;
 
 use std::array;
 use std::env;
@@ -18,6 +19,7 @@ use std::process::ExitCode;
 use std::time::Instant;
 
 use model::{Place, Rules, State, Thing};
+use random::Random;
 use smp_locks::memory::Real;
 use smp_locks::ticket::Ticket;
 use smp_scheduling::sleeping::{Count, SleepingLock};
@@ -28,26 +30,6 @@ use smp_scheduling::way::{
 use smp_scheduling::{Calls, Here, Next, Scheduler, Time, Why};
 
 type L = Ticket<Real>;
-
-struct Random(u64);
-
-impl Random {
-    /// Xorshift, with a product at the end.
-    fn next(&mut self) -> u64 {
-        self.0 ^= self.0 >> 12;
-        self.0 ^= self.0 << 25;
-        self.0 ^= self.0 >> 27;
-        self.0.wrapping_mul(0x2545_f491_4f6c_dd1d)
-    }
-
-    fn below(&mut self, end: usize) -> usize {
-        ((self.next() >> 32) as usize * end) >> 32
-    }
-
-    fn one_in(&mut self, many: usize) -> bool {
-        self.below(many) == 0
-    }
-}
 
 /// What a task has asked for and not got. It asks again when it runs again.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -78,10 +60,7 @@ struct Compared<W: Way, const CPUS: usize, const TASKS: usize> {
 
 impl<W: Way, const CPUS: usize, const TASKS: usize> Compared<W, CPUS, TASKS> {
     fn new(seed: u64, prints: bool) -> Self {
-        let mut random = Random(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1);
-        for _ in 0..4 {
-            random.next();
-        }
+        let mut random = Random::new(seed);
         let turn = random.below(6);
         let library: Box<Scheduler<Real, L, W, CPUS, TASKS>> = Box::new(Scheduler::NEW);
         library.set_turn(turn);
@@ -521,8 +500,11 @@ ways! {
         WOKEN: Woken = Woken::ToHalted,
     }
     EveningOutToHalted {
-        EVENS: Option<Evens> = Some(Evens { every: 1, from: 2 }),
+        EVENS: Option<Evens> = Some(Evens { every: 1, from: 2, ..EVENS }),
         WOKEN: Woken = Woken::ToHalted,
+    }
+    EveningOutAgain {
+        EVENS: Option<Evens> = Some(Evens { again: true, ..EVENS }),
     }
     BothHalf {
         TAKES: Option<Takes> = Some(Takes { many: Many::Half, ..TAKES }),
@@ -545,6 +527,7 @@ fn all() -> Vec<Sizes> {
         sizes::<TakingWhereWoken>("taking-where-woken"),
         sizes::<TakingToHalted>("taking-to-halted"),
         sizes::<EveningOut>("evening-out"),
+        sizes::<EveningOutAgain>("evening-out-again"),
         sizes::<EveningOutToHalted>("evening-out-to-halted"),
         sizes::<Both>("both"),
         sizes::<BothHalf>("both-half"),

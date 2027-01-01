@@ -222,7 +222,7 @@ ways! {
         HELD: Held = Held::OwnFirst,
     }
     EveningOutToHalted {
-        EVENS: Option<Evens> = Some(Evens { every: 1, from: 2 }),
+        EVENS: Option<Evens> = Some(Evens { every: 1, from: 2, ..EVENS }),
         WOKEN: Woken = Woken::ToHalted,
     }
 }

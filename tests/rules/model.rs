@@ -50,6 +50,8 @@ pub struct Task {
     pub place: Place,
     pub wakeups: usize,
     last: usize,
+    /// Went from one queue to another one, and has not run since.
+    waits_there: bool,
     /// Who waits for its end.
     pub awaited: Option<usize>,
 }
@@ -73,6 +75,10 @@ pub struct Rules {
     queues: Vec<Vec<usize>>,
     /// CPUs that a task was given to because they have halted. They have to be called.
     pub chosen: Vec<usize>,
+    /// How often a task went from one queue to another one, and how often it had not run since the last
+    /// time.
+    pub moves: usize,
+    pub moves_again: usize,
 }
 
 impl Rules {
@@ -92,6 +98,7 @@ impl Rules {
             place: Place::Nowhere,
             wakeups: 0,
             last: 0,
+            waits_there: false,
             awaited: None,
         };
         Self {
@@ -104,6 +111,8 @@ impl Rules {
             tasks: vec![task; tasks],
             queues: vec![Vec::new(); if W::QUEUES == Queues::One { 1 } else { cpus }],
             chosen: Vec::new(),
+            moves: 0,
+            moves_again: 0,
         }
     }
 
@@ -168,6 +177,7 @@ impl Rules {
             Some(task) => {
                 self.tasks[task].place = Place::Runs(cpu);
                 self.tasks[task].last = cpu;
+                self.tasks[task].waits_there = false;
                 self.cpus[cpu].state = State::Runs;
                 Next::Run(task)
             }
@@ -185,7 +195,7 @@ impl Rules {
             && now >= self.cpus[cpu].compared + evens.every * self.turn
         {
             self.cpus[cpu].compared = now;
-            self.even_out(cpu, why == Why::Idle, evens.from);
+            self.even_out(cpu, why, evens);
         }
         if self.queues[own].is_empty()
             && why != Why::GivesUp
@@ -210,14 +220,27 @@ impl Rules {
     }
 
     /// Each of the others is taken to run one task more than lie in its queue.
-    fn even_out(&mut self, cpu: usize, idle: bool, from: usize) {
+    fn even_out(&mut self, cpu: usize, why: Why, evens: Evens) {
         let Some(other) = self.longest(cpu) else {
             return;
         };
         let length = self.queues[other].len();
-        let more = (length + usize::from(idle)).saturating_sub(self.queues[cpu].len());
-        if more >= from {
-            self.move_over(other, cpu, (more / 2).max(1).min(length), Which::Oldest);
+        let own = self.queues[cpu].len();
+        let more = (length + usize::from(why == Why::Idle)).saturating_sub(own);
+        if more < evens.from {
+            return;
+        }
+        // One that waits there since it was moved is left alone, unless this CPU has nothing else.
+        let any = evens.again || (own == 0 && why != Why::GivesUp);
+        let (wanted, others): (Vec<usize>, Vec<usize>) =
+            (self.queues[other].iter()).partition(|task| any || !self.tasks[**task].waits_there);
+        let many = (more / 2).max(1).min(wanted.len());
+        if many > 0 {
+            let stay = |task: &usize| wanted[many..].contains(task) || others.contains(task);
+            let order = self.queues[other].clone();
+            self.queues[other] = wanted[..many].to_vec();
+            self.queues[other].extend(order.into_iter().filter(stay));
+            self.move_over(other, cpu, many, Which::Oldest);
         }
     }
 
@@ -229,8 +252,12 @@ impl Rules {
             Which::Newest => queue.drain(queue.len() - many..).collect(),
         };
         for task in &moved {
-            self.tasks[*task].place = Place::Ready(to);
+            let task = &mut self.tasks[*task];
+            task.place = Place::Ready(to);
+            self.moves_again += usize::from(task.waits_there);
+            task.waits_there = true;
         }
+        self.moves += many;
         // The next one to run is among them.
         self.cpus[to].moved = many - 1;
         self.queues[to].extend(moved);

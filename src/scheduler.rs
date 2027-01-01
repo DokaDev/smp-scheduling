@@ -11,7 +11,7 @@ use smp_locks::Lock;
 use smp_locks::memory::{Memory, Plain, Word};
 
 use crate::list::{Links, List};
-use crate::way::{From, Halted, Held, Many, Noted, Queues, Saved, Takes, Way, Which, Woken};
+use crate::way::{Evens, From, Halted, Held, Many, Noted, Queues, Saved, Takes, Way, Which, Woken};
 use crate::{Calls, Next, Time, Timer, Why};
 
 /// In place of the number of a task, + 1.
@@ -36,6 +36,9 @@ const KINDS: usize = 4;
 /// In `Queue::halted`, times the bit of the CPU.
 const TIMED: usize = 1 << (usize::BITS / 2);
 
+/// In `Task::last`: it came from another queue and has not run since.
+const MOVED: usize = 1 << (usize::BITS - 1);
+
 #[repr(align(128))]
 pub(crate) struct Apart<T>(pub T);
 
@@ -56,7 +59,7 @@ struct Task<M: Memory> {
     /// Of those that sleep until a time: the time, and who is next on that CPU.
     until: M::Plain,
     later: M::Plain,
-    /// The CPU that ran it last.
+    /// The CPU that ran it last. While it is in a queue, `MOVED` may stand there too.
     last: M::Plain,
 }
 
@@ -202,6 +205,8 @@ impl<M: Memory, L: Lock<M>, W: Way, const CPUS: usize, const TASKS: usize>
     /// Whether CPUs note in words without a lock that they have halted: who puts a task into one queue
     /// may have to call a CPU that looks at all of them.
     const IN_WORDS: bool = W::TAKES.is_some() || matches!(W::WOKEN, Woken::ToHalted);
+    /// Whether somebody asks which tasks have been moved and have not run since.
+    const MARKS: bool = matches!(W::EVENS, Some(Evens { again: false, .. }));
 
     /// The task that this CPU runs.
     #[inline]
@@ -581,7 +586,7 @@ impl<M: Memory, L: Lock<M>, W: Way, const CPUS: usize, const TASKS: usize>
         {
             // SAFETY: only this CPU uses it.
             unsafe { self.me().evened.write(now) };
-            let first = self.even_out(evens.from, matches!(why, Why::Idle));
+            let first = self.even_out(evens, why);
             if first.is_some() {
                 return first;
             }
@@ -646,7 +651,7 @@ impl<M: Memory, L: Lock<M>, W: Way, const CPUS: usize, const TASKS: usize>
                 Many::One => length.min(1),
                 Many::Half => length.div_ceil(2),
             };
-            if self.take_into_hands(from, many, takes.which) == 0 {
+            if self.take_into_hands(from, many, takes.which, true) == 0 {
                 continue;
             }
             // SAFETY: only this CPU uses it.
@@ -674,31 +679,33 @@ impl<M: Memory, L: Lock<M>, W: Way, const CPUS: usize, const TASKS: usize>
     }
 
     /// Returns the next one for this CPU if it has got any.
-    fn even_out(&self, least: usize, is_idle: bool) -> Option<usize> {
+    fn even_out(&self, evens: Evens, why: Why) -> Option<usize> {
         let from = self.longest()?;
         // Each of the others has one more that it runs.
         let own = self.queue().length.load(Relaxed);
         let many = |length: usize| {
-            let more = (length + usize::from(is_idle)).saturating_sub(own);
-            if more >= least {
+            let more = (length + usize::from(matches!(why, Why::Idle))).saturating_sub(own);
+            if more >= evens.from {
                 (more / 2).max(1).min(length)
             } else {
                 0
             }
         };
-        if self.take_into_hands(from, many, Which::Oldest) == 0 {
+        let has_nothing = own == 0 && !matches!(why, Why::GivesUp);
+        if self.take_into_hands(from, many, Which::Oldest, evens.again || has_nothing) == 0 {
             return None;
         }
         self.put_down(true)
     }
 
     /// Takes `many` of so many out of the queue of another CPU, and returns how many it got. They keep
-    /// their order.
+    /// their order. If not `again`, those that were moved before and have not run since stay there.
     fn take_into_hands(
         &self,
         from: usize,
         many: impl FnOnce(usize) -> usize,
         which: Which,
+        again: bool,
     ) -> usize {
         let hands = &self.me().hands;
         if matches!(W::HELD, Held::OwnFirst) {
@@ -707,25 +714,35 @@ impl<M: Memory, L: Lock<M>, W: Way, const CPUS: usize, const TASKS: usize>
         let taken = self.locked(&self.all.queues[from], |queue| {
             let many = many(queue.length.load(Relaxed));
             let links = |task| self.links(task);
-            for _ in 0..many {
+            let mut taken = 0;
+            while taken < many {
                 // SAFETY: behind the lock, and only this CPU uses its hands.
                 unsafe {
+                    let last = |task: usize| &self.all.tasks[task].last;
+                    let task = match which {
+                        _ if !again => queue
+                            .tasks
+                            .take_if(links, |task| last(task).read() & MOVED == 0),
+                        Which::Oldest => queue.tasks.take_first(links),
+                        Which::Newest => queue.tasks.take_last(links),
+                    };
+                    let Some(task) = task else {
+                        break;
+                    };
+                    if Self::MARKS {
+                        last(task).write(last(task).read() | MOVED);
+                    }
                     match which {
-                        Which::Oldest => {
-                            let task = queue.tasks.take_first(links);
-                            hands.append(links, task.expect("the length is right"));
-                        }
-                        Which::Newest => {
-                            let task = queue.tasks.take_last(links);
-                            hands.prepend(links, task.expect("the length is right"));
-                        }
+                        Which::Oldest => hands.append(links, task),
+                        Which::Newest => hands.prepend(links, task),
                     }
                 }
+                taken += 1;
             }
-            if many > 0 {
-                self.shorter(queue, many);
+            if taken > 0 {
+                self.shorter(queue, taken);
             }
-            many
+            taken
         });
         if matches!(W::HELD, Held::OwnFirst) {
             self.unlock(self.queue());

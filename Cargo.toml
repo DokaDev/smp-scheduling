@@ -33,3 +33,9 @@ harness = false
 name = "rules"
 path = "tests/rules/main.rs"
 harness = false
+
+# Prints tables.
+[[test]]
+name = "simulation"
+path = "tests/simulation.rs"
+harness = false

@@ -51,6 +51,9 @@ pub struct Evens {
     /// much. With 1 a task that is too many goes round, with 2 it stays where it is. What a CPU runs
     /// counts too. That of the others cannot be seen: each is taken to run one.
     pub from: usize,
+    /// Whether it takes tasks too that came from another queue and have not run since. Then a task can go
+    /// from queue to queue for ever and never run. If not, only a CPU that has nothing else takes them.
+    pub again: bool,
 }
 
 /// Where a task goes that was asleep.
@@ -171,7 +174,11 @@ pub const TAKES: Takes = Takes {
     from: From::Longest,
 };
 
-pub const EVENS: Evens = Evens { every: 4, from: 1 };
+pub const EVENS: Evens = Evens {
+    every: 4,
+    from: 1,
+    again: false,
+};
 
 /// One queue, and a task that still has to be left is passed over.
 pub struct PassedOver;
