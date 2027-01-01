@@ -42,7 +42,9 @@ pub fn all(tries: &mut Tries) {
         }
     }
     if wake::there() > 2 {
-        gives_up::<Watched<OneQueue>>(tries);
+        for ends in [false, true] {
+            gives_up::<Watched<OneQueue>>(tries, ends);
+        }
     }
 }
 
@@ -123,6 +125,7 @@ pub fn waker_goes_on<W: Sharing>(
     let steps = [const { AtomicU64::new(0) }; cpu::MOST];
     let [asked, rounds, needed, lay, late] = [const { AtomicU64::new(0) }; 5];
     let [latest, its_step] = [const { AtomicU64::new(0) }; 2];
+    let before = apic::sent_count();
     tasks::on::<W>(cpus, cpus, "waker_goes_on", LIMIT_US, NO_END, &|task| {
         if task > sleepers {
             while answered[0].load(Relaxed) != most {
@@ -198,11 +201,12 @@ pub fn waker_goes_on<W: Sharing>(
             meeting.leads(round, edge.near(round));
         }
     });
+    let messages = apic::sent_count() - before;
     let [rounds, needed, lay, late] = [rounds, needed, lay, late].map(AtomicU64::into_inner);
     let [latest, its_step] = [latest, its_step].map(|time| apic::to_us(time.into_inner()));
     print!(
         "WAKER_GOES_ON way={} noted={:?} cpus={cpus} sleepers={sleepers} rounds={rounds} \
-         needed_a_message={needed} lay_in_queue={lay} late={late} latest_us={latest} \
+         needed_a_message={needed} messages={messages} lay_in_queue={lay} late={late} latest_us={latest} \
          a_cpu_did_not_get_on_for_us={its_step}",
         W::NAME,
         W::Way::NOTED,
@@ -210,7 +214,12 @@ pub fn waker_goes_on<W: Sharing>(
     tries.ends(if lies_expected {
         lay >= ENOUGH
     } else {
-        lay == 0 && on_both_sides(rounds, needed)
+        // With one sleeper no message is sent that nobody needs. Besides these there is at most one for each
+        // task that begins, and one to each other CPU at the end. At the beginning one is mostly enough for
+        // each other CPU, but one that has halted again by then is called once more. With more sleepers the
+        // others need some too.
+        let no_others = sleepers > 1 || messages < needed + 2 * cpus as u64;
+        lay == 0 && on_both_sides(rounds, needed) && no_others
     });
 }
 
@@ -220,14 +229,19 @@ pub fn waker_goes_on<W: Sharing>(
 /// first one. But the third one counts as called from then on, and nobody calls it again. So as soon as
 /// it halts again, it gets a task to which the two others do not come.
 ///
+/// If `ends`, a task wakes the second one and ends, and the first one waits for that end. Then `left` wakes the
+/// first one, in all ways, and that is the same for the third CPU.
+///
 /// For three CPUs: with more another one that halts would do.
-pub fn gives_up<W: Sharing>(tries: &mut Tries) {
+pub fn gives_up<W: Sharing>(tries: &mut Tries, ends: bool) {
     const CPUS: usize = 3;
     const ROUNDS: u64 = 200;
     const FIRST: usize = 0;
     const SECOND: usize = 1;
     const THIRD: usize = 2;
+    const ENDS: usize = 3;
 
+    let count = if ends { 4 } else { 3 };
     // Of the second and the third task: the last round in which they ran.
     let [second, third, over, its_cpu] = [const { AtomicU64::new(0) }; 4];
     let [rounds, needed, lay, late, latest] = [const { AtomicU64::new(0) }; 5];
@@ -235,7 +249,14 @@ pub fn gives_up<W: Sharing>(tries: &mut Tries) {
         let own = cpu::this().number();
         (0..CPUS).all(|cpu| cpu == own || tasks::halts(cpu))
     };
-    let ran = tasks::on::<W>(CPUS, CPUS, "gives_up", LIMIT_US, NO_END, &|task| {
+    let ran = tasks::on::<W>(CPUS, count, "gives_up", LIMIT_US, NO_END, &|task| {
+        if task == ENDS {
+            while !others_halt() {
+                core::hint::spin_loop();
+            }
+            tasks::wake::<W>(SECOND);
+            return;
+        }
         if task != FIRST {
             for round in 1.. {
                 tasks::sleep::<W>();
@@ -254,18 +275,23 @@ pub fn gives_up<W: Sharing>(tries: &mut Tries) {
             }
         }
         for round in 1..=ROUNDS {
-            while !others_halt() {
-                core::hint::spin_loop();
-            }
-            let before = cpu::this().number();
-            tasks::wake::<W>(SECOND);
-            tasks::give_up::<W>();
+            let by_left = if ends {
+                tasks::claim_at_the_end::<W>(ENDS) > 0
+            } else {
+                while !others_halt() {
+                    core::hint::spin_loop();
+                }
+                let before = cpu::this().number();
+                tasks::wake::<W>(SECOND);
+                tasks::give_up::<W>();
+                // Otherwise the CPU that was called was faster, and there was nothing to put back.
+                cpu::this().number() != before
+            };
             while second.load(Acquire) < round {
                 core::hint::spin_loop();
             }
-            // Otherwise the CPU that was called was faster, and there was nothing to put back.
             let own = cpu::this().number();
-            needed.fetch_add(u64::from(own != before), Relaxed);
+            needed.fetch_add(u64::from(by_left), Relaxed);
             let its = its_cpu.load(Relaxed) as usize;
             let other = (0..CPUS).find(|cpu| ![own, its].contains(cpu)).unwrap();
             while !tasks::halts(other) {
@@ -293,9 +319,15 @@ pub fn gives_up<W: Sharing>(tries: &mut Tries) {
             while third.load(Acquire) < round {
                 core::hint::spin_loop();
             }
-            if lay.load(Relaxed) == ENOUGH {
+            if lay.load(Relaxed) == ENOUGH || round == ROUNDS {
                 break;
             }
+            if ends {
+                tasks::start_claimed::<W>(ENDS, 1);
+            }
+        }
+        if ends {
+            tasks::act::<W>(|me| me.give_back(ENDS));
         }
         while !others_halt() {
             core::hint::spin_loop();
@@ -306,15 +338,16 @@ pub fn gives_up<W: Sharing>(tries: &mut Tries) {
     });
     let [rounds, needed, lay, late] = [rounds, needed, lay, late].map(AtomicU64::into_inner);
     print!(
-        "GIVES_UP way={} cpus={CPUS} ended={} rounds={rounds} put_back_by_left={needed} \
+        "GIVES_UP way={} ends={ends} cpus={CPUS} ended={} rounds={rounds} {}_by_left={needed} \
          lay_in_queue={lay} late={late} latest_us={}",
         W::NAME,
         ran.ended,
+        if ends { "woken" } else { "put_back" },
         apic::to_us(latest.into_inner()),
     );
     // Otherwise nothing was tried.
     let often_enough = needed >= rounds / 10;
-    tries.ends(ran.ended == CPUS && often_enough && lay == 0);
+    tries.ends(ran.ended == count && often_enough && lay == 0);
 }
 
 /// Whether enough of the rounds were on each side of the edge. Otherwise nothing was tried.

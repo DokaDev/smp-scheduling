@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 //! What each CPU has for itself, reached through the base of `gs`, and registers of the CPU.
 
-use core::arch::asm;
 use core::arch::x86_64::{__cpuid, _rdtsc};
+use core::arch::{asm, naked_asm};
 use core::cell::UnsafeCell;
 use core::sync::atomic::{
     AtomicBool, AtomicU32, AtomicU64, AtomicUsize,
@@ -61,6 +61,9 @@ pub struct Cpu {
     pub deadline: AtomicU64,
     /// What its timer is set to. 0 if it has come since.
     pub timer_set: AtomicU64,
+    /// How long that was then, and how often it came sooner.
+    pub timer_steps: AtomicU64,
+    pub timers_early: AtomicU64,
     /// How often its timer came, how often before `counted_since`, and how often in a row it was set to a
     /// time that had passed.
     pub timers: AtomicU64,
@@ -126,6 +129,8 @@ impl Cpu {
             timer_came: AtomicU64::new(0),
             deadline: AtomicU64::new(0),
             timer_set: AtomicU64::new(0),
+            timer_steps: AtomicU64::new(0),
+            timers_early: AtomicU64::new(0),
             timers: AtomicU64::new(0),
             timers_before: AtomicU64::new(0),
             counted_since: AtomicU64::new(0),
@@ -269,16 +274,24 @@ impl Drop for InterruptsOff {
 
 /// Turns interrupts on together with the halt, and off again behind it: one that comes before the halt
 /// ends it and is not missed. They are off before.
-pub fn halt_until_interrupt() {
-    // SAFETY: as in `interrupts_on`. After `sti` the next instruction still runs without them.
-    unsafe { asm!("sti", "hlt", "cli", options(nostack)) };
+#[unsafe(naked)]
+pub extern "C" fn halt_until_interrupt() {
+    // After `sti` the next instruction still runs without them.
+    naked_asm!("sti", "hlt", "cli", "ret");
 }
 
 /// The same in two steps, to see it go wrong: after the first one an interrupt can come whose work the halt
 /// then leaves lying.
-pub fn halt_after_interrupts_on() {
-    // SAFETY: as above.
-    unsafe { asm!("sti", "nop", "hlt", "cli", options(nostack)) };
+#[unsafe(naked)]
+pub extern "C" fn halt_after_interrupts_on() {
+    naked_asm!("sti", "nop", "hlt", "cli", "ret");
+}
+
+/// Whether an interrupt that came at this address has ended one of these halts. Between the `hlt` and the
+/// `cli` is the only place for it, also for a second one that comes right after the first.
+pub fn has_ended_halt(rip: u64) -> bool {
+    let behind = |halt: extern "C" fn(), length: u64| halt as usize as u64 + length;
+    rip == behind(halt_until_interrupt, 2) || rip == behind(halt_after_interrupts_on, 3)
 }
 
 /// Halts until `ready`. Interrupts are off when it looks, and when it returns.

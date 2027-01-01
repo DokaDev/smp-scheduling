@@ -111,37 +111,107 @@ pub fn start_own() {
     }
 }
 
-/// Both rates against the interval timer, which has a known one. It takes two in a row that fit each other:
-/// with a wrong one the timer comes too early or too late all the time. To see it fail, the first
-/// counter gets so many per cent more with each measurement.
+/// Both rates against the interval timer, which has a known one. To see it fail, both counters get so many per
+/// cent more with each measurement.
 pub fn measure(faster: u64) {
-    /// So far apart may they be, in millionths. Without the pairs below it was 310 at most, and 9200 once.
-    const MOST_APART: u64 = 500;
+    let (steps, number) = two_that_agree(faster);
+    for (to, steps) in STEPS.iter().zip(steps) {
+        to.store(steps, Relaxed);
+    }
+    let [clock, timer] = steps.map(|steps| steps / MEASURED_MS);
+    println!("RATES time_stamp_kHz={clock} timer_kHz={timer} measurements={number}");
+}
+
+/// Whether 50 ms are still 50 ms by the rates that all times of this boot were taken with. For the end of a
+/// boot, with interrupts off and no timer set.
+pub fn are_rates_right() -> bool {
+    /// In millionths.
+    const MOST_OFF: u64 = 5000;
+
+    let (steps, number) = two_that_agree(0);
+    let off = [0, 1].map(|counter| apart(steps[counter], STEPS[counter].load(Relaxed)));
+    let off = off[0].max(off[1]);
+    let is_right = off <= MOST_OFF;
+    println!(
+        "RATES_AT_THE_END off_in_millionths={off} measurements={number} {}",
+        if is_right { "ok" } else { "NOT_EXPECTED" }
+    );
+    is_right
+}
+
+/// If the machine underneath takes the CPU away at the end of the 50 ms, both counters have gone on for too
+/// long, and if it does so at the beginning, for too short, each time by the same factor. Then they fit each
+/// other, and every time of the boot is wrong. 16.5 % was seen. So two measurements in a row have to agree.
+/// Returns also how many it took.
+fn two_that_agree(faster: u64) -> ([u64; 2], u64) {
+    /// Without KVM one boot needed 8 of them.
+    const MOST: u64 = 20;
 
     let mut before = measure_once();
-    for number in 1..=5 {
-        let mut steps = measure_once();
-        steps[0] += steps[0] * faster * number / 100;
-        let [one, other] = [before[0] * steps[1], steps[0] * before[1]];
-        let apart = scale(one.abs_diff(other), 1_000_000, one);
-        if apart <= MOST_APART {
-            for (to, steps) in STEPS.iter().zip(steps) {
-                to.store(steps, Relaxed);
-            }
-            let [clock, timer] = steps.map(|steps| steps / MEASURED_MS);
-            println!("RATES time_stamp_kHz={clock} timer_kHz={timer} apart_in_millionths={apart}");
-            return;
+    for number in 2..=MOST {
+        let steps = measure_once().map(|steps| steps + steps * faster * number / 100);
+        if let Some(steps) = agreed(before, steps) {
+            return (steps, number);
         }
         before = steps;
     }
     report::limit(
         Limit::Rates,
-        format_args!("the rates of the time stamp counter and of the timer do not fit each other"),
-    );
+        format_args!("no two of {MOST} measurements of the clocks in a row agree"),
+    )
 }
 
-/// The steps of the time stamp counter and of the timer in 50 ms.
+/// The smaller one of two measurements, if they agree. Not the smallest of all: one that began late is too
+/// small.
+const fn agreed(one: [u64; 2], other: [u64; 2]) -> Option<[u64; 2]> {
+    /// In millionths, each counter with itself. The boots on one computer differ by more than this from each
+    /// other, without KVM by up to 3 %.
+    const MOST_APART: u64 = 1000;
+    /// And the one counter measured by the other: with a wrong rate the timer comes too early or too late
+    /// all the time.
+    const MOST_APART_RATIO: u64 = 500;
+
+    let agree = apart(one[0], other[0]) <= MOST_APART
+        && apart(one[1], other[1]) <= MOST_APART
+        && apart(one[0] * other[1], other[0] * one[1]) <= MOST_APART_RATIO;
+    if !agree {
+        None
+    } else if one[0] < other[0] {
+        Some(one)
+    } else {
+        Some(other)
+    }
+}
+
+/// In millionths of the smaller one.
+const fn apart(one: u64, other: u64) -> u64 {
+    let less = if one < other { one } else { other };
+    scale(one.abs_diff(other), 1_000_000, less)
+}
+
+const _: () = {
+    const RIGHT: [u64; 2] = [100_000_000, 50_000_000];
+    // Both 5 % too high, once.
+    const AWAY: [u64; 2] = [105_000_000, 52_500_000];
+    assert!(agreed(AWAY, RIGHT).is_none() && agreed(RIGHT, AWAY).is_none());
+    // Each of them close enough, but not both together.
+    assert!(agreed([100_050_000, 49_975_000], RIGHT).is_none());
+    assert!(matches!(
+        agreed([100_050_000, 50_025_000], RIGHT),
+        Some(RIGHT)
+    ));
+};
+
+/// The steps of the time stamp counter and of the timer in 50 ms. Those of the first one are between two plain
+/// readings at the two ends. The pairs of `while_counting` move by more than that and only say how fast the
+/// timer is beside it.
 fn measure_once() -> [u64; 2] {
+    let (clock, [clock_beside, timer]) = while_counting(machine::over_50_ms);
+    [clock, scale(timer, clock, clock_beside)]
+}
+
+/// The steps of both counters of this CPU while `wait` runs. Interrupts are off, and no timer is set.
+fn while_counting<T>(wait: impl FnOnce() -> T) -> (T, [u64; 2]) {
     // SAFETY: interrupts are off, and the timer is masked while it counts.
     unsafe {
         write(TIMER_VECTOR, MASKED | TIMER);
@@ -149,7 +219,7 @@ fn measure_once() -> [u64; 2] {
     }
     // The machine underneath can stop the CPU between the two readings. So it reads them some times, and
     // the pair with the shortest time around it counts.
-    let clock = || {
+    let both = || {
         let read_both = |_| {
             let before = cpu::now();
             // SAFETY: reading the count changes nothing.
@@ -159,13 +229,15 @@ fn measure_once() -> [u64; 2] {
         let (_, time, count) = (0..8).map(read_both).min().expect("it has read them");
         [time, count]
     };
-    let (start, end) = machine::over_50_ms(clock);
+    let start = both();
+    let result = wait();
+    let end = both();
     // SAFETY: as above. 0 stops it.
     unsafe {
         write(INITIAL_COUNT, 0);
         write(TIMER_VECTOR, TIMER);
     }
-    [end[0] - start[0], end[1] - start[1]]
+    (result, [end[0] - start[0], end[1] - start[1]])
 }
 
 pub fn from_us(microseconds: u64) -> u64 {
@@ -176,17 +248,18 @@ pub fn to_us(steps: u64) -> u64 {
     scale(steps, MEASURED_MS * 1000, STEPS[0].load(Relaxed))
 }
 
-fn scale(value: u64, by: u64, of: u64) -> u64 {
-    (u128::from(value) * u128::from(by) / u128::from(of)) as u64
+const fn scale(value: u64, by: u64, of: u64) -> u64 {
+    (value as u128 * by as u128 / of as u128) as u64
 }
 
 /// The interrupt comes at this time, or at once if it has passed. Replaces what was set before. If
 /// the count is too short for the time, the interrupt comes earlier, and `timer` sets it again.
 pub fn set_timer(time: u64) {
     let own = cpu::this();
-    own.timer_set.store(time, Relaxed);
+    own.timer_set.store(time, Release);
     let now = cpu::now();
     let steps = time.saturating_sub(now);
+    own.timer_steps.store(steps, Relaxed);
     let in_a_row = match steps {
         0 => own.set_too_late.load(Relaxed) + 1,
         _ => 0,
@@ -212,6 +285,15 @@ pub fn set_timer(time: u64) {
     unsafe { write(INITIAL_COUNT, count) };
 }
 
+/// The timer comes as soon as this CPU takes interrupts again, which are off now.
+pub fn set_timer_and_wait() {
+    set_timer(cpu::now());
+    // SAFETY: reading it changes nothing.
+    while unsafe { read(REQUESTED + TIMER as u32 / 32) } >> (TIMER % 32) & 1 == 0 {
+        core::hint::spin_loop();
+    }
+}
+
 pub fn stop_timer() {
     cpu::this().timer_set.store(0, Relaxed);
     // SAFETY: an interrupt that is on its way still has its gate.
@@ -225,10 +307,15 @@ pub fn timer_came(rip: u64) -> Option<(u64, u64)> {
     let now = cpu::now();
     end_of_interrupt();
     own.timer_came.store(now, Relaxed);
-    let was_set = own.timer_set.swap(0, Relaxed);
+    // In this order: see `tasks::halts_uncalled`.
+    tasks::interrupt_came(rip);
+    let was_set = own.timer_set.swap(0, Release);
     if was_set > 0 && own.set_too_late.load(Relaxed) == 0 {
         let late = now.saturating_sub(was_set);
         own.timer_late.fetch_max(late, Relaxed);
+        // By more than a hundredth of the time it was set to.
+        let is_early = was_set.saturating_sub(now) * 100 > own.timer_steps.load(Relaxed);
+        own.timers_early.fetch_add(u64::from(is_early), Relaxed);
     }
     let timers = own.timers.load(Relaxed) + 1;
     own.timers.store(timers, Relaxed);
@@ -280,9 +367,11 @@ pub fn handle_timer_without_tasks() {
 }
 
 /// Only ends the halt. The CPU then looks for what it is called for.
-extern "C" fn call(_: u64) {
+extern "C" fn call(rip: u64) {
     end_of_interrupt();
     let own = cpu::this();
+    // In this order: see `tasks::halts_uncalled`.
+    tasks::interrupt_came(rip);
     own.calls_seen.store(own.calls.load(Acquire), Release);
     let received = &own.received;
     received.store(received.load(Relaxed) + 1, Relaxed);
@@ -368,6 +457,17 @@ pub fn sent_count() -> u64 {
 pub fn most_timers() -> u64 {
     let all = CPUS.iter().map(|cpu| cpu.timers.load(Relaxed));
     all.max().unwrap_or(0)
+}
+
+pub fn timers_of(cpu: usize) -> u64 {
+    CPUS[cpu].timers.load(Relaxed)
+}
+
+/// How often a timer came before its time, of all CPUs, and how often it came at all. Some of that is right: one
+/// that has come while interrupts are off is taken later, and by then the timer may be set to another time.
+pub fn early_timers() -> [u64; 2] {
+    let all = |of: fn(&cpu::Cpu) -> &AtomicU64| CPUS.iter().map(|cpu| of(cpu).load(Relaxed)).sum();
+    [all(|cpu| &cpu.timers_early), all(|cpu| &cpu.timers)]
 }
 
 /// The longest row of times that had passed when a CPU set its timer to them.

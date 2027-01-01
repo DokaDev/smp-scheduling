@@ -63,10 +63,19 @@ fn counts() -> impl Iterator<Item = usize> {
 fn old_ones<W: Sharing>(tries: &mut Tries) {
     for cpus in counts() {
         registers::giving_up::<W>(tries, cpus, TASKS);
-        registers::cut_off::<W>(tries, cpus, TASKS);
+        // A task that is alone on its CPU is never cut off.
+        let few = match W::Way::QUEUES {
+            Queues::One => cpus + 1,
+            Queues::Each => 2 * cpus,
+        };
+        for tasks in [few, TASKS] {
+            registers::cut_off::<W>(tries, cpus, tasks);
+        }
         wakeups::in_turns::<W>(tries, cpus, cpus, 50);
         interrupts::woken_by_interrupts::<W>(tries, cpus, TASKS);
-        interrupts::until_a_time::<W>(tries, cpus, TASKS);
+        for tasks in [1, TASKS] {
+            interrupts::until_a_time::<W>(tries, cpus, tasks);
+        }
         // Where a CPU goes on with what it has, the timer calls no other one.
         if cpus > 1 && W::LOOKS_AGAIN {
             interrupts::timer_calls::<W>(tries, cpus);
@@ -78,7 +87,9 @@ fn old_ones<W: Sharing>(tries: &mut Tries) {
         (Queues::One, _) | (_, Woken::WhereItIsWoken)
     );
     if wake::there() > 2 && takes_it {
-        wakeups::gives_up::<W>(tries);
+        for ends in [false, true] {
+            wakeups::gives_up::<W>(tries, ends);
+        }
     }
     // Each round costs messages, and more CPUs do nothing else than these. With three the messages that
     // come out of `left` are needed too, but not in the ways that put the old task back before.
@@ -227,6 +238,7 @@ fn alone<W: Sharing>(tries: &mut Tries, cpus: usize) {
     const SLEEPS: u64 = 50;
 
     let before = apic::sent_count();
+    let timers = [0, 1, 2, 3, 4, 5, 6, 7].map(apic::timers_of);
     let ran = tasks::on::<W>(cpus, 1, "alone", LIMIT_US, 50, &|task| {
         // At the start each CPU looks once, and may get the task if it comes before the first one.
         while tasks::halt_count() < cpus as u64 - 1 {
@@ -239,8 +251,16 @@ fn alone<W: Sharing>(tries: &mut Tries, cpus: usize) {
         }
     });
     let messages = apic::sent_count() - before;
+    // Most of all that did not have the task.
+    let its_cpu = tasks::cpu_of(0);
+    let others = (0..cpus).filter(|cpu| *cpu != its_cpu);
+    let most_timers = others
+        .map(|cpu| apic::timers_of(cpu) - timers[cpu])
+        .max()
+        .unwrap_or(0);
     print!(
-        "ALONE way={} cpus={cpus} ended={} turns={} moves={} messages={messages}",
+        "ALONE way={} cpus={cpus} ended={} turns={} moves={} messages={messages} \
+         timers_of_another_cpu={most_timers}",
         W::NAME,
         ran.ended,
         ran.turns,
@@ -252,7 +272,10 @@ fn alone<W: Sharing>(tries: &mut Tries, cpus: usize) {
     let may_move = W::Way::EVENS.is_some() && W::Way::TAKES.is_none();
     // At most one for each wakeup, and two for each other CPU: to begin, and at the end.
     let few_messages = messages <= SLEEPS + 2 * (cpus as u64 - 1);
-    tries.ends(ran.ended == 1 && (ran.moves == 0 || may_move) && few_messages);
+    // One that has halted without a time to compare the queues has nothing to set its timer to. With a timer
+    // it would look again at each turn, and a message that is missing would not be noticed.
+    let few_timers = most_timers <= 1 || W::Way::EVENS.is_some();
+    tries.ends(ran.ended == 1 && (ran.moves == 0 || may_move) && few_messages && few_timers);
 }
 
 /// All tasks begin on the first CPU. They go on until each CPU has had one, if the way shares them, but only
@@ -358,5 +381,11 @@ fn shares<W: Sharing>(tries: &mut Tries, cpus: usize) {
         ran.moves
     );
     let may_halt = W::Way::EVENS.is_some() && W::Way::TAKES.is_none();
-    tries.ends(ran.ended == tasks && least > 0 && (halts == 0 || may_halt));
+    // By taking alone one task moves at most once. A way that takes and compares has to do both: it had
+    // at least 9 moves with 2 CPUs.
+    let does_both = W::Way::EVENS.is_some() && W::Way::TAKES.is_some();
+    let moves_enough = !does_both || ran.moves > cpus as u64;
+    // The smallest part that was seen is 0.158, in more than 2000 tries.
+    let fair = least >= most / 20 && least > 0;
+    tries.ends(ran.ended == tasks && fair && moves_enough && (halts == 0 || may_halt));
 }

@@ -45,6 +45,7 @@ pub fn all(tries: &mut Tries) {
         two_wake(tries);
     }
     loses_its_stack::<Watched<OneQueue>>(tries, false);
+    own_timer::<Watched<OneQueue>>(tries);
     if cpu::is_emulated() {
         loses_its_stack::<Watched<NothingWaitsForLeft>>(tries, true);
     }
@@ -60,6 +61,9 @@ pub fn with_one_queue(tries: &mut Tries) {
     of_way::<Watched<PassedOver>>(tries);
     of_way::<Watched<WaitedFor>>(tries);
     of_way::<Watched<LockHeld>>(tries);
+    own_timer::<Watched<PassedOver>>(tries);
+    own_timer::<Watched<WaitedFor>>(tries);
+    own_timer::<Watched<LockHeld>>(tries);
     handle_debug(None);
 }
 
@@ -98,6 +102,8 @@ struct Parts<'a> {
     other_halts: bool,
     /// Whether the way makes it wait at most places until the first one has left its stack.
     other_waits: bool,
+    /// The first one is not stopped. Its timer comes, and takes the CPU from it.
+    own_timer: bool,
     /// Helps the one that does not come back.
     rescue: &'a (dyn Fn() + Sync),
     /// A third one, if there is one, again and again, and what lets it see the end.
@@ -113,6 +119,7 @@ impl Parts<'_> {
         other: &|_| {},
         other_halts: false,
         other_waits: false,
+        own_timer: false,
         rescue: &tasks::call_all_others,
         third: &|| {},
         at_end: &|| {},
@@ -169,10 +176,15 @@ fn wakes(tries: &mut Tries) {
 /// has to come back from two sleeps, and not from a third one.
 fn two_wake(tries: &mut Tries) {
     const SLEEPER: usize = 2;
-    let slept = AtomicU64::new(0);
+    // The last place for which the other one has given its wakeup. `DONE` is also written for it.
+    let [slept, other_woke] = [const { AtomicU64::new(0) }; 2];
     let parts = Parts {
         stretch: &|_| tasks::wake::<OneQueue>(SLEEPER),
         behind_it: &|place| {
+            // Before that it is right if the third one sleeps and its CPU halts.
+            while other_woke.load(Acquire) < place {
+                core::hint::spin_loop();
+            }
             let begin = cpu::now();
             while slept.load(Acquire) < 2 * place {
                 if cpu::now() - begin > apic::from_us(50_000) && (0..3).any(tasks::halts_uncalled) {
@@ -191,7 +203,10 @@ fn two_wake(tries: &mut Tries) {
                 WRONG_AT.store(place, Relaxed);
             }
         },
-        other: &|_| tasks::wake::<OneQueue>(SLEEPER),
+        other: &|place| {
+            tasks::wake::<OneQueue>(SLEEPER);
+            other_woke.store(place, Release);
+        },
         third: &|| {
             tasks::sleep::<OneQueue>();
             slept.fetch_add(1, Release);
@@ -266,6 +281,64 @@ fn loses_its_stack<W: Sharing>(tries: &mut Tries, goes_wrong: bool) {
     }
 }
 
+/// The stretch: what a task calls with interrupts on, and last it gives up while a third one is ready. At each place
+/// the timer of its own CPU comes and takes that from it, and it goes on with another one. What it has read
+/// of the first CPU must not be used then. That does harm only where the task changes: before that the
+/// stretch passes such a mistake.
+///
+/// Without KVM an interrupt comes only between two blocks of instructions, and turning them off does not end
+/// one. So a mistake there never shows by chance. With the flag set each instruction is a block.
+///
+/// These calls are in it: `wake`, `sleep` when the wakeup is there already, `claim` and `give_up`. The others are
+/// not: `sleep` without a wakeup, `sleep_until`, `claim_at_the_end` and `start_claimed`.
+fn own_timer<W: Sharing>(tries: &mut Tries) {
+    const FIRST: usize = 0;
+
+    let its_cpu = AtomicU64::new(0);
+    let parts = Parts {
+        before: &|| {
+            // The third one has to be inside `give_up`, and comes back from there to `trap_off`. If the timer
+            // has cut it off it would come back through the handler, and the flag would be lost.
+            tasks::give_up::<W>();
+            its_cpu.store(tasks::cpu_of(FIRST) as u64, Relaxed);
+        },
+        stretch: &|_| {
+            // The second one finds the wakeup of the first and comes back at once.
+            tasks::wake::<W>(FIRST);
+            tasks::sleep::<W>();
+            tasks::claim::<W>(FIRST);
+            tasks::give_up::<W>();
+        },
+        behind_it: &|place| {
+            if tasks::cpu_of(FIRST) as u64 != its_cpu.load(Relaxed) {
+                DONE_AT.store(place, Relaxed);
+            }
+        },
+        // Has the other CPU. The third task gets the one of the first and keeps it, so the first one comes
+        // here.
+        other: &|place| {
+            while DONE.load(Acquire) < place {
+                if !tasks::runs(FIRST) {
+                    tasks::give_up::<W>();
+                }
+                core::hint::spin_loop();
+            }
+        },
+        third: &|| {
+            if DONE.load(Acquire) >= BEGIN.load(Acquire) {
+                tasks::give_up::<W>();
+                // The CPU may come from the stretch.
+                trap_off();
+            }
+            core::hint::spin_loop();
+        },
+        own_timer: true,
+        ..Parts::NONE
+    };
+    let name = format_args!("any_call other=own_timer way={}", W::NAME);
+    stop_everywhere::<W>(tries, [2, 3], name, false, &parts);
+}
+
 /// The last place for which the stretch was seen at its end, which is a halt or `trap_off`, with the flag
 /// still set. Otherwise the flag was lost on the way, and nobody was stopped at the places behind that.
 static AT_END: AtomicU64 = AtomicU64::new(0);
@@ -278,6 +351,7 @@ static ADDRESS: AtomicU64 = AtomicU64::new(0);
 static BEGIN: AtomicU64 = AtomicU64::new(0);
 static DONE: AtomicU64 = AtomicU64::new(0);
 static OTHER_HALTS: AtomicBool = AtomicBool::new(false);
+static OWN_TIMER: AtomicBool = AtomicBool::new(false);
 /// The last place at which the other one got as far as it can before the stretch went on. At the others,
 /// `not_done`, it waited longer than `LIMIT_US` in `let_other_begin`. Looked at once, with 3 CPUs without KVM
 /// and locks that note who has them: at all of these places the stopped CPU had a lock, or was about to
@@ -305,6 +379,7 @@ fn stop_everywhere<W: Sharing>(
     for counter in [&CHOSEN, &BEGIN, &DONE, &DONE_AT, &WRONG_AT, &AT_END] {
         counter.store(0, Relaxed);
     }
+    OWN_TIMER.store(parts.own_timer, Relaxed);
     OTHER_HALTS.store(parts.other_halts, Relaxed);
     let [cpus, count] = counts;
     // For one that comes back later than this it looks why. If that is expected at many places, sooner.
@@ -437,6 +512,10 @@ fn stop_everywhere<W: Sharing>(
         // The lock of the queue is held until `left`, so the second one can be done at about half of the
         // places. At some of them the machine underneath takes its CPU away.
         places / 4
+    } else if parts.own_timer {
+        // At the others it had given up already, and came back to the same CPU. The least that was seen is 529
+        // of 893.
+        places / 3
     } else {
         places / 2
     };
@@ -473,7 +552,12 @@ extern "C" fn after_instruction(at: &mut Interrupted) {
     if place == CHOSEN.load(Relaxed) {
         at.rflags &= !TRAP;
         ADDRESS.store(at.rip, Relaxed);
-        let_other_begin(place);
+        if OWN_TIMER.load(Relaxed) {
+            BEGIN.store(place, Release);
+            tasks::cut_off_now();
+        } else {
+            let_other_begin(place);
+        }
         return;
     }
     // SAFETY: the next instructions of the kernel. They can be read, and are not the last of its image.

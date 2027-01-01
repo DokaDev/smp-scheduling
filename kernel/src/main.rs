@@ -71,6 +71,9 @@ extern "C" fn main(info: *const BootInfo) -> ! {
         good &= tries::all();
     }
     good &= wake::nobody_came_late(&woken);
+    good &= apic::are_rates_right();
+    let [early, timers] = apic::early_timers();
+    println!("TIMERS {timers} before_their_time={early}");
     println!(
         "KERNEL_END good={good} messages={} most_timers_of_a_cpu={} most_times_passed_in_a_row={} \
          interrupts_nobody_asked_for={}",

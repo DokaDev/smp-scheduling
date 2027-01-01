@@ -120,23 +120,28 @@ pub fn cut_off<W: Sharing>(tries: &mut Tries, cpus: usize, tasks: usize) {
     if !tries.may_run::<W>() {
         return;
     }
-    const TURN_US: u64 = 50;
-    /// A timer that is always late would change nothing else here. The machine underneath can make one turn
-    /// longer, but not all of them. The shortest had 78 us at most, in 142 tries.
-    const MOST_SHORTEST_US: u64 = 3 * TURN_US;
+    // With few tasks each CPU takes one that another one is just leaving. Where it has to wait for the stack,
+    // turns of 50 us were over before the task had got on, without KVM on 8 CPUs more than 30 times in a
+    // row.
+    let turn_us = if tasks == TASKS { 50 } else { 200 };
+    /// In turns. A timer that takes twice the time would change nothing else here. The machine underneath can
+    /// make one turn longer, but not all of them. With turns of 50 us and as few tasks as can be the shortest
+    /// had 78 us at most in right kernels. With many tasks one of them is cut off sooner now and then, and that
+    /// hides such a timer.
+    const MOST_SHORTEST: u64 = 2;
     const CUTS: u64 = 10;
-    /// Of the loop of two instructions in which a task is cut off: longer than a turn.
-    const LOOPS: u64 = 200_000;
+    // Of the loop of two instructions in which a task is cut off: longer than a turn.
+    let loops = 4000 * turn_us;
 
     let least = least(cpus, tasks, CUTS);
     let wrong = AtomicU64::new(0);
     let done = AtomicUsize::new(0);
-    let ran = tasks::on::<W>(cpus, tasks, "cut_off", LIMIT_US, TURN_US, &|task| {
+    let ran = tasks::on::<W>(cpus, tasks, "cut_off", LIMIT_US, turn_us, &|task| {
         let mut round = 0;
         let mut is_done = false;
         while done.load(Relaxed) < tasks {
             round += 1;
-            wrong.fetch_add(over_loop(task, round, LOOPS), Relaxed);
+            wrong.fetch_add(over_loop(task, round, loops), Relaxed);
             if !is_done && round >= CUTS && tasks::cuts_of(task) >= least {
                 is_done = true;
                 done.fetch_add(1, Relaxed);
@@ -161,7 +166,7 @@ pub fn cut_off<W: Sharing>(tries: &mut Tries, cpus: usize, tasks: usize) {
             && ran.cuts >= least * tasks as u64
             && moves_fit::<W>(&ran, cpus, tasks)
             && !ran.cut_too_early
-            && (least == 0 || shortest < apic::from_us(MOST_SHORTEST_US))
+            && (least == 0 || shortest < apic::from_us(MOST_SHORTEST * turn_us))
             && wrong == 0,
     );
 }

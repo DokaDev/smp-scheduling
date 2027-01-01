@@ -87,6 +87,37 @@ fn moves_fit<W: Sharing>(ran: &Ran, cpus: usize, tasks: usize) -> bool {
     }
 }
 
+/// How many tries a run makes, without KVM and with it, where those are left out that could damage more than
+/// numbers. A way that somebody forgets, or a loop over nothing, would be a good boot otherwise. Whoever adds
+/// a try changes the numbers here. 0: nobody has looked at a boot with so many CPUs.
+fn should_be() -> u64 {
+    let of = match (wake::there(), RUN) {
+        (1, "stacks") => [35, 29],
+        (2, "stacks") => [108, 96],
+        (3, "stacks") => [175, 157],
+        (4 | 8, "stacks") => [233, 209],
+        (1, "queues") => [66, 54],
+        (2, "queues") => [181, 157],
+        (3, "queues") => [289, 253],
+        (4 | 8, "queues") => [389, 341],
+        (1, _) => [16, 16],
+        (2, _) => [56, 52],
+        (3, _) => [89, 83],
+        (4, _) => [122, 114],
+        (8, _) => [155, 145],
+        _ => [0, 0],
+    };
+    of[usize::from(!cpu::is_emulated())]
+}
+
+const RUN: &str = if cfg!(feature = "stacks") {
+    "stacks"
+} else if cfg!(feature = "queues") {
+    "queues"
+} else {
+    "without_a_name"
+};
+
 /// Those of this run. All at once would be more messages than a CPU may send with KVM.
 pub fn all() -> bool {
     let mut tries = Tries {
@@ -107,6 +138,17 @@ pub fn all() -> bool {
         steps::all(&mut tries);
         registers::all(&mut tries);
     }
-    println!("TRIES {} as_expected={}", tries.made, tries.as_expected);
-    tries.made == tries.as_expected
+    let should_be = should_be();
+    println!(
+        "TRIES {} as_expected={} should_be={should_be} run={RUN}",
+        tries.made, tries.as_expected
+    );
+    if should_be == 0 {
+        println!(
+            "NO_NUMBER for {} CPUs: how many tries there should be is not known, so this boot does not count. \
+             That is not a try that has failed",
+            wake::there()
+        );
+    }
+    tries.made == tries.as_expected && tries.made == should_be
 }

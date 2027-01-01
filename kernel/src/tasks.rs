@@ -53,7 +53,7 @@ pub trait Sharing: Sized + 'static {
     const NAME: &'static str;
     /// See `Watched`.
     const IS_WATCHED: bool = false;
-    const HALT: fn() = cpu::halt_until_interrupt;
+    const HALT: extern "C" fn() = cpu::halt_until_interrupt;
     /// Whether a CPU that puts a task into a queue looks there again before it halts.
     const LOOKS_AGAIN: bool =
         matches!(Self::Way::QUEUES, Queues::One) || Self::Way::TAKES.is_some();
@@ -123,7 +123,7 @@ sharing! {
         const IS_WATCHED: bool = true;
     }
     HaltsTooLate => HaltsTooLate: "halts_too_late" {
-        const HALT: fn() = cpu::halt_after_interrupts_on;
+        const HALT: extern "C" fn() = cpu::halt_after_interrupts_on;
     }
     WaitedForInTwoSteps => WaitedForInTwoSteps: "waited_for_in_two_steps" {}
     PassedOver => PassedOver: "passed_over" {}
@@ -181,6 +181,10 @@ pub struct Own {
     halts: AtomicU64,
     /// When it halted last, and when it went on. The first one is the later one for as long as it halts.
     halt_began: AtomicU64,
+    /// What `Cpu::calls` was before it looked for work the last time.
+    calls_before: AtomicU64,
+    /// The next timer takes the CPU from the task, whether its turn is over or not.
+    is_cut_off: AtomicBool,
     halt_ended: AtomicU64,
     /// How often a turn was over and the task went on, although more tasks were there than CPUs.
     went_on: AtomicU64,
@@ -224,6 +228,8 @@ impl Own {
             began: AtomicU64::new(0),
             halts: AtomicU64::new(0),
             halt_began: AtomicU64::new(0),
+            calls_before: AtomicU64::new(0),
+            is_cut_off: AtomicBool::new(false),
             halt_ended: AtomicU64::new(0),
             went_on: AtomicU64::new(0),
             came: AtomicU64::new(0),
@@ -642,6 +648,7 @@ fn until_all_ended<W: Sharing>() {
                     report::all_wait(left);
                 }
             }
+            own.tasks.calls_before.store(calls, Relaxed);
             own.tasks.halt_began.store(cpu::now(), Release);
             W::HALT();
             own.tasks.halt_ended.store(cpu::now(), Release);
@@ -680,6 +687,12 @@ pub fn act<W: Sharing>(what: impl FnOnce(&Me<'_, W>) -> Calls) {
         }
         apic::call_one(cpu);
     });
+}
+
+/// For a handler that has come while a task runs: the task loses the CPU as soon as it takes interrupts again.
+pub fn cut_off_now() {
+    cpu::this().tasks.is_cut_off.store(true, Relaxed);
+    apic::set_timer_and_wait();
 }
 
 /// Gives the CPU to the next task, or to the main stack if there is none. Comes back when the caller has
@@ -996,10 +1009,11 @@ extern "C" fn timer<W: Sharing>(rip: u64) {
             unsafe { (*what)() };
         }
     }
+    let is_cut_off = cpu.tasks.is_cut_off.swap(false, Relaxed);
     let mut over = false;
     act::<W>(|me| {
         let timer = me.timer(now as usize);
-        over = timer.over;
+        over = timer.over || is_cut_off;
         if !over {
             // Comparing the queues can be due already, and stays so until a CPU without a task looks again.
             // With the timer set to that, the next interrupt would come at once, and it would never look.
@@ -1155,27 +1169,40 @@ pub fn halts(cpu: usize) -> bool {
     own.halt_began.load(Acquire) > own.halt_ended.load(Acquire)
 }
 
-/// Whether it does, all calls to it have come, and the same halt goes on nevertheless. That takes a while to
-/// see: a CPU that was called has counted that some instructions before it notes that the halt is over. And
-/// a message comes some time after it was counted.
+/// Whether it does, and neither a message nor its timer is about to end that. Then what it should do is lost, and
+/// not late. No time that somebody has waited decides here:
+/// - Nobody has called it since it looked for work before this halt. One that is on its way was counted before.
+/// - Or all messages to it were taken, and the halt goes on. Then they came between that look and the `hlt`.
+/// - Its timer is not due. One that is due and has not come ends the halt as soon as the CPU runs.
+///
+/// In the other direction a CPU that is awake again must not look like one that halts. Its handlers note the end
+/// of the halt first, and only then that the message was seen or that the timer has come. This reads in
+/// the opposite order: first those two, then whether the same halt still goes on. So if it finds them, it
+/// finds the end as well. Who asks has to know that whoever had to call this CPU has done so.
 pub fn halts_uncalled(cpu: usize) -> bool {
-    const GOES_ON_US: u64 = 1000;
-
-    let begin = cpu::now();
     let cpu = &CPUS[cpu];
-    let halt = || {
-        let all_have_come = cpu.calls_seen.load(Acquire) == cpu.calls.load(Acquire);
-        (halts(cpu.number()) && all_have_come).then(|| cpu.tasks.halt_began.load(Relaxed))
-    };
+    let halt = || halts(cpu.number()).then(|| cpu.tasks.halt_began.load(Acquire));
     let first = halt();
-    while first.is_some() && halt() == first {
-        if cpu::now() - begin > apic::from_us(GOES_ON_US) {
-            return true;
-        }
-        gets_on();
-        core::hint::spin_loop();
+    let calls = cpu.calls.load(Acquire);
+    let nobody_called = cpu.tasks.calls_before.load(Acquire) == calls;
+    let all_have_come = cpu.calls_seen.load(Acquire) == calls;
+    let timer = cpu.timer_set.load(Acquire);
+    let is_timer_due = timer != 0 && timer <= cpu::now();
+    first.is_some() && (nobody_called || all_have_come) && !is_timer_due && halt() == first
+}
+
+/// Every handler that can end a halt calls this first, with the address at which it came. The CPU notes the
+/// end itself too, but some instructions later, and the machine underneath can take it away in between.
+pub fn interrupt_came(rip: u64) {
+    if cpu::has_ended_halt(rip) {
+        cpu::this().tasks.halt_ended.store(cpu::now(), Release);
     }
-    false
+}
+
+/// Whether a CPU has this task.
+pub fn runs(task: usize) -> bool {
+    CPUS.iter()
+        .any(|cpu| cpu.tasks.running.load(Acquire) == task)
 }
 
 /// Where this task runs, or ran last.
@@ -1201,7 +1228,7 @@ pub fn print(have_stopped: bool) {
         println!(
             "CPU_STATE {} halted={} halts={} timer_set_in_us={} next_interrupt_in_us={} ends_in_us={} \
              timer_count_left={count} waits_timer={} waits_message={} in_service={in_service:#b} \
-             sent={} received={} timers={}",
+             sent={} received={} calls={} calls_seen={} calls_before_the_halt={} timers={}",
             cpu.number(),
             halts(cpu.number()),
             cpu.tasks.halts.load(Relaxed),
@@ -1212,6 +1239,9 @@ pub fn print(have_stopped: bool) {
             waits >> 1,
             cpu.sent.load(Relaxed),
             cpu.received.load(Relaxed),
+            cpu.calls.load(Relaxed),
+            cpu.calls_seen.load(Relaxed),
+            cpu.tasks.calls_before.load(Relaxed),
             cpu.timers.load(Relaxed),
         );
     }

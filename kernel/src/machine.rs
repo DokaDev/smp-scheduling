@@ -8,6 +8,8 @@
 use core::arch::asm;
 use core::fmt;
 
+use crate::cpu;
+
 const COM1: u16 = 0x3f8;
 const LINE_STATUS: u16 = COM1 + 5;
 const HOLDING_EMPTY: u8 = 1 << 5;
@@ -70,12 +72,11 @@ pub fn exit(value: u32) -> ! {
     unsafe {
         asm!("out dx, eax", in("dx") 0xf4_u16, in("eax") value, options(nomem, nostack, preserves_flags));
     }
-    crate::cpu::stop()
+    cpu::stop()
 }
 
-/// What `clock` says at the start and at the end of 50 ms, by the third channel of the programmable
-/// interval timer.
-pub fn over_50_ms<T>(clock: impl Fn() -> T) -> (T, T) {
+/// The steps of the time stamp counter in 50 ms, by the third channel of the programmable interval timer.
+pub fn over_50_ms() -> u64 {
     /// It counts down at 1193182 Hz.
     const COUNTER: u16 = 0x42;
     const COMMAND: u16 = 0x43;
@@ -92,9 +93,9 @@ pub fn over_50_ms<T>(clock: impl Fn() -> T) -> (T, T) {
         out8(COMMAND, 0b1011_0000);
         out8(COUNTER, low);
         out8(COUNTER, high);
-        let start = clock();
+        let begin = cpu::now();
         while in8(CONTROL) & ENDED == 0 {}
-        (start, clock())
+        cpu::now() - begin
     }
 }
 
