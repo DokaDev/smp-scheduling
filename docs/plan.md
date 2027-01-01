@@ -49,7 +49,7 @@ Within a queue the next one is always the one that has waited longest, and all t
 | it notes first and looks again, with interrupts off until it halts | does not lie there |
 | a message is sent only to a CPU that has noted that it has nothing to do | none is missing |
 | two CPUs take from each other at the same moment | nobody waits for good, each task is there once |
-| one task, and seven CPUs that have nothing to do | it runs, and is not carried around |
+| one task, and seven CPUs that have nothing to do | it runs, and is not carried around. With evening out it can be: a CPU sees how long the queue of another one is, not whether that one runs something |
 | all tasks begin on one CPU | fixed: the others have nothing to do. Otherwise all CPUs have work after one turn at the latest |
 | 3 tasks on 2 CPUs that never give up | fixed: one gets twice as much as the other two. One queue: equal to within a turn |
 | a task ends while another one waits for its end | the stack is used again only after the CPU has left it |
