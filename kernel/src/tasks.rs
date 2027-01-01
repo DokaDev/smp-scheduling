@@ -882,10 +882,17 @@ extern "C" fn timer<W: Sharing>(rip: u64) {
         add_one(&watched.between);
     }
     let next_interrupt = &cpu.tasks.next_interrupt;
-    if now >= next_interrupt.load(Relaxed) {
+    let was_next = next_interrupt.load(Relaxed);
+    if now >= was_next {
         let interval = INTERVAL.load(Relaxed);
         // Not always the same: tasks that repeat something would be interrupted at the same place each time.
-        next_interrupt.store(now + interval + now % (interval / 4), Relaxed);
+        let next = now + interval + now % (interval / 4);
+        // If that had passed already when it was set, this handler takes longer than the interval, and the
+        // task has not got on by one instruction. With KVM that was seen for 2 ms, with 65 us for a handler
+        // that mostly takes 9. So now the task gets more time than all that took.
+        let has_passed = cpu.set_too_late.load(Relaxed) > 0;
+        let more = if has_passed { 2 * (now - was_next) } else { 0 };
+        next_interrupt.store(next + more, Relaxed);
         // SAFETY: this CPU has a time for the next one only while it takes part, and `interrupted` keeps
         // the reference for longer.
         if let Some(what) = unsafe { *INTERRUPT.0.get() } {

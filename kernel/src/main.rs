@@ -65,9 +65,11 @@ extern "C" fn main(info: *const BootInfo) -> ! {
     }
     good &= wake::nobody_came_late(&woken);
     println!(
-        "KERNEL_END good={good} messages={} most_timers_of_a_cpu={} interrupts_nobody_asked_for={}",
+        "KERNEL_END good={good} messages={} most_timers_of_a_cpu={} most_times_passed_in_a_row={} \
+         interrupts_nobody_asked_for={}",
         apic::sent_count(),
         apic::most_timers(),
+        apic::most_too_late(),
         apic::nobody_asked_count()
     );
     // A run that is made for a report does not get here.

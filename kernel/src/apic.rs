@@ -11,7 +11,7 @@ use core::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use crate::cpu::{self, CPUS, MOST, read, write};
 use crate::exceptions::{interrupt_entry, set_handler};
 use crate::machine::{self, out8};
-use crate::report;
+use crate::{report, tasks};
 
 /// Vectors. The old controller gets 0x20 to 0x2f.
 pub const TIMER: u64 = 0x40;
@@ -57,10 +57,10 @@ const LOOKS_AFTER: u64 = 64;
 
 /// A handler that sets its own timer to a time that has passed gets the next interrupt at once, and does
 /// nothing else any more. So both have a limit, and the machine ends with a report: how often in a row that
-/// may be, and how often the timer of a CPU may come in 100 ms. The shortest time that a try sets again and
-/// again is 20 us. In a row it was 4 at most in a boot without KVM, and 60 with a handler that set its own
-/// timer too late.
-const MOST_SET_TOO_LATE: u64 = 30;
+/// may be, and how often the timer of a CPU may come in 100 ms. In a row it can be once for each task that
+/// sleeps until a time, if they are close together: 12 were seen. The shortest time that a try sets again
+/// and again is 20 us.
+const MOST_SET_TOO_LATE: u64 = tasks::TASKS as u64;
 const COUNTED_MS: u64 = 100;
 const MOST_TIMERS: u64 = COUNTED_MS * 1000 / 20;
 
@@ -112,10 +112,17 @@ fn measure() {
         write(TIMER_VECTOR, MASKED | TIMER);
         write(INITIAL_COUNT, u64::from(u32::MAX));
     }
+    // The machine underneath can stop the CPU between the two readings. That made one rate 0.9 % too high
+    // once. So it reads them some times, and the pair with the shortest time around it counts.
     let clock = || {
-        // SAFETY: reading the count changes nothing.
-        let count = u64::from(u32::MAX) - unsafe { read(CURRENT_COUNT) };
-        (cpu::now(), count)
+        let read_both = |_| {
+            let before = cpu::now();
+            // SAFETY: reading the count changes nothing.
+            let count = u64::from(u32::MAX) - unsafe { read(CURRENT_COUNT) };
+            (cpu::now() - before, before, count)
+        };
+        let (_, time, count) = (0..8).map(read_both).min().expect("it has read them");
+        (time, count)
     };
     let (start, end) = machine::over_50_ms(clock);
     // SAFETY: as above. 0 stops it.
@@ -149,15 +156,20 @@ fn scale(value: u64, by: u64, of: u64) -> u64 {
 pub fn set_timer(time: u64) {
     let own = cpu::this();
     own.timer_set.store(time, Relaxed);
-    let steps = time.saturating_sub(cpu::now());
+    let now = cpu::now();
+    let steps = time.saturating_sub(now);
     let in_a_row = match steps {
         0 => own.set_too_late.load(Relaxed) + 1,
         _ => 0,
     };
     own.set_too_late.store(in_a_row, Relaxed);
+    own.most_too_late.fetch_max(in_a_row, Relaxed);
     assert!(
         in_a_row <= MOST_SET_TOO_LATE,
-        "the timer was set to a time that has passed {in_a_row} times in a row"
+        "the timer was set to a time that has passed {in_a_row} times in a row, now one of {} us ago. \
+         Its handler began {} us ago",
+        to_us(now - time),
+        to_us(now - own.timer_came.load(Relaxed))
     );
     let [clock, timer] = STEPS.each_ref().map(|steps| steps.load(Relaxed));
     // A count of 0 would stop the timer.
@@ -290,6 +302,12 @@ pub fn sent_count() -> u64 {
 /// Of the CPU whose timer came most often.
 pub fn most_timers() -> u64 {
     let all = CPUS.iter().map(|cpu| cpu.timers.load(Relaxed));
+    all.max().unwrap_or(0)
+}
+
+/// The longest row of times that had passed when a CPU set its timer to them.
+pub fn most_too_late() -> u64 {
+    let all = CPUS.iter().map(|cpu| cpu.most_too_late.load(Relaxed));
     all.max().unwrap_or(0)
 }
 

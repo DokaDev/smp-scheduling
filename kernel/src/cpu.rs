@@ -67,6 +67,7 @@ pub struct Cpu {
     pub timers_before: AtomicU64,
     pub counted_since: AtomicU64,
     pub set_too_late: AtomicU64,
+    pub most_too_late: AtomicU64,
     /// How many messages it has sent, and how many have come.
     pub sent: AtomicU64,
     pub received: AtomicU64,
@@ -122,6 +123,7 @@ impl Cpu {
             timers_before: AtomicU64::new(0),
             counted_since: AtomicU64::new(0),
             set_too_late: AtomicU64::new(0),
+            most_too_late: AtomicU64::new(0),
             sent: AtomicU64::new(0),
             received: AtomicU64::new(0),
             controller: [const { AtomicU64::new(0) }; 3],

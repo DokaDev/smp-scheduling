@@ -130,26 +130,25 @@ pub fn until_a_time<W: Sharing>(tries: &mut Tries, cpus: usize, tasks: usize) {
 
 /// One CPU and one task, which sleeps. The interrupt that wakes it is steered to where the CPU has left the
 /// task and has not halted yet. It has to end the halt. If it came before and the CPU halts nevertheless,
-/// the task lies in the queue until the next interrupt, which is far away. That there was a second one tells
-/// this from a CPU that the machine underneath took away.
-///
-/// Each round takes as long as its interrupt. Without KVM this try once did not end in 20 s. Why was not
-/// found: it did not come again in 195 tries. So there is a limit, and a report if it is reached.
+/// the task lies in the queue until the next interrupt, which is far away. That another one came long after
+/// it tells this from a CPU that the machine underneath took away. Any other one: the timer may come a
+/// little early and is only set again then, but the halt has ended.
 fn before_the_halt<W: Sharing>(tries: &mut Tries, interrupts_on: &str, lies_expected: bool) {
     /// From setting the timer to the interrupt. With 20 and KVM nearly every interrupt found the task still
     /// running, even if it slept at once.
     const AHEAD_US: u64 = 100;
     const ENDS_AFTER_US: u64 = LIMIT_US / 2;
 
-    let came = AtomicU64::new(0);
+    let woken_at = AtomicU64::new(0);
     let asleep = AtomicBool::new(false);
     let found_running = AtomicBool::new(false);
     let [rounds, ran, lay, late] = [const { AtomicU64::new(0) }; 4];
     let [due, too_late, latest] = [const { AtomicU64::new(0) }; 3];
     let wakes = || {
-        came.fetch_add(1, Relaxed);
         if asleep.swap(false, Relaxed) {
-            let after = cpu::now() - due.load(Relaxed);
+            let now = cpu::now();
+            woken_at.store(now, Relaxed);
+            let after = now - due.load(Relaxed);
             too_late.fetch_add(after, Relaxed);
             latest.fetch_max(after, Relaxed);
             found_running.store(cpu::this().tasks.running() == 0, Relaxed);
@@ -161,7 +160,6 @@ fn before_the_halt<W: Sharing>(tries: &mut Tries, interrupts_on: &str, lies_expe
             let mut edge = Edge::new();
             let end = cpu::now() + apic::from_us(ENDS_AFTER_US);
             for round in 1..=MOST_ROUNDS {
-                came.store(0, Relaxed);
                 asleep.store(true, Relaxed);
                 let begin = cpu::now();
                 let time = begin + apic::from_us(AHEAD_US);
@@ -169,7 +167,9 @@ fn before_the_halt<W: Sharing>(tries: &mut Tries, interrupts_on: &str, lies_expe
                 tasks::interrupt_at(time);
                 work(edge.near(round));
                 tasks::sleep::<W>();
-                if came.load(Relaxed) > 1 {
+                let latest_interrupt = cpu::this().timer_came.load(Relaxed);
+                let waited = latest_interrupt.saturating_sub(woken_at.load(Relaxed));
+                if waited > apic::from_us(NO_ANSWER_US) {
                     lay.fetch_add(1, Relaxed);
                 } else if cpu::now() - begin > apic::from_us(NO_ANSWER_US) {
                     late.fetch_add(1, Relaxed);
@@ -183,13 +183,12 @@ fn before_the_halt<W: Sharing>(tries: &mut Tries, interrupts_on: &str, lies_expe
                 edge.came(was_running);
                 assert!(
                     cpu::now() < end,
-                    "{interrupts_on}: round={round} task_still_ran={} lay={} late={} near={} came={} \
+                    "{interrupts_on}: round={round} task_still_ran={} lay={} late={} near={} \
                      interrupts_late_by_us={} latest_us={}",
                     ran.load(Relaxed),
                     lay.load(Relaxed),
                     late.load(Relaxed),
                     edge.near(round + 1),
-                    came.load(Relaxed),
                     apic::to_us(too_late.load(Relaxed)) / round,
                     apic::to_us(latest.load(Relaxed)),
                 );
