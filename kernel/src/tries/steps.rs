@@ -15,12 +15,14 @@ use core::sync::atomic::{
     Ordering::{Acquire, Relaxed, Release},
 };
 
+use smp_scheduling::sleeping::handed;
 use smp_scheduling::way::{
     EveningOut, Fixed, LockHeld, NotesTooLate, NothingWaitsForLeft, OneQueue, PassedOver, Queues,
     Saved, Taking, WaitedFor, Way, Woken,
 };
 
 use super::meeting::ENOUGH;
+use super::sleeping::{Lock, give_back, take};
 use super::wakeups::{List, Waits};
 use super::{LIMIT_US, Tries};
 use crate::exceptions::{Interrupted, handle_debug};
@@ -67,6 +69,18 @@ pub fn with_one_queue(tries: &mut Tries) {
     handle_debug(None);
 }
 
+/// The same while a task waits for a lock, gives one back, or waits for the end of another task.
+pub fn with_locks(tries: &mut Tries) {
+    if wake::there() < 2 {
+        return;
+    }
+    handle_debug(Some(after_instruction));
+    takes_a_lock(tries);
+    gives_a_lock_back(tries);
+    waits_for_the_end(tries);
+    handle_debug(None);
+}
+
 /// The same with a queue for each CPU.
 pub fn with_own_queues(tries: &mut Tries) {
     if wake::there() < 2 {
@@ -96,6 +110,8 @@ struct Parts<'a> {
     stretch: &'a (dyn Fn(u64) + Sync),
     /// The first one afterwards.
     behind_it: &'a (dyn Fn(u64) + Sync),
+    /// The second one, before the first one begins with `before`.
+    before_other: &'a (dyn Fn() + Sync),
     /// The second one, when the first one has been stopped.
     other: &'a (dyn Fn(u64) + Sync),
     /// Whether the second one sleeps in there. It is as far as it can get when its CPU has halted.
@@ -108,6 +124,8 @@ struct Parts<'a> {
     rescue: &'a (dyn Fn() + Sync),
     /// A third one, if there is one, again and again, and what lets it see the end.
     third: &'a (dyn Fn() + Sync),
+    /// The third one does that once and ends. The first one starts it again.
+    third_ends: bool,
     at_end: &'a (dyn Fn() + Sync),
 }
 
@@ -116,12 +134,14 @@ impl Parts<'_> {
         before: &|| {},
         stretch: &|_| {},
         behind_it: &|_| {},
+        before_other: &|| {},
         other: &|_| {},
         other_halts: false,
         other_waits: false,
         own_timer: false,
         rescue: &tasks::call_all_others,
         third: &|| {},
+        third_ends: false,
         at_end: &|| {},
     };
 }
@@ -158,6 +178,100 @@ fn looks_and_notes(tries: &mut Tries, how: Waits) {
     };
     let name = format_args!("waits_in_a_list how={how:?}");
     stop_everywhere::<OneQueue>(tries, [2, 2], name, how == Waits::LooksFirst, &parts);
+}
+
+type OneWatched = Watched<OneQueue>;
+type FreeForAnybody = Lock<{ handed::NEVER }>;
+
+/// The stretch: a task takes a lock that the other one has, and sleeps until it is given back.
+fn takes_a_lock(tries: &mut Tries) {
+    let lock = FreeForAnybody::NEW;
+    let parts = Parts {
+        before_other: &|| {
+            take::<OneWatched, _>(&lock);
+        },
+        stretch: &|_| {
+            take::<OneWatched, _>(&lock);
+        },
+        behind_it: &|_| give_back::<OneWatched, _>(&lock),
+        other: &|_| give_back::<OneWatched, _>(&lock),
+        ..Parts::NONE
+    };
+    let name = format_args!("takes_a_lock other=gives_it_back");
+    stop_everywhere::<OneWatched>(tries, [2, 2], name, false, &parts);
+}
+
+/// The stretch: a task gives a lock back for which a third one waits. That first makes it free and then wakes the
+/// third one. The other one takes it meanwhile, if it is free, and otherwise waits behind the third one.
+fn gives_a_lock_back(tries: &mut Tries) {
+    const WAITS: usize = 2;
+
+    let lock = FreeForAnybody::NEW;
+    let [round, asked, had_it] = [const { AtomicU64::new(0) }; 3];
+    let parts = Parts {
+        before: &|| {
+            let last = round.fetch_add(1, Relaxed);
+            while had_it.load(Acquire) < last {
+                tasks::give_up::<OneWatched>();
+            }
+            take::<OneWatched, _>(&lock);
+            tasks::wake::<OneWatched>(WAITS);
+            // It asks, does not get it, and then it has no CPU any more: it is in the list and sleeps.
+            while asked.load(Acquire) <= last || tasks::runs(WAITS) {
+                tasks::give_up::<OneWatched>();
+            }
+        },
+        stretch: &|_| give_back::<OneWatched, _>(&lock),
+        other: &|_| {
+            take::<OneWatched, _>(&lock);
+            give_back::<OneWatched, _>(&lock);
+        },
+        other_halts: true,
+        third: &|| {
+            tasks::sleep::<OneWatched>();
+            asked.fetch_add(1, Release);
+            take::<OneWatched, _>(&lock);
+            give_back::<OneWatched, _>(&lock);
+            had_it.fetch_add(1, Release);
+        },
+        at_end: &|| tasks::wake::<OneWatched>(WAITS),
+        ..Parts::NONE
+    };
+    let name = format_args!("gives_a_lock_back other=takes_it");
+    stop_everywhere::<OneWatched>(tries, [2, 3], name, false, &parts);
+}
+
+/// The stretch: a task waits for the end of a third one, and sleeps until then. The other one wakes that and gives
+/// it its CPU, and so it ends there.
+fn waits_for_the_end(tries: &mut Tries) {
+    const ENDS: usize = 2;
+
+    let [round, sleeps] = [const { AtomicU64::new(0) }; 2];
+    let parts = Parts {
+        before: &|| {
+            let last = round.fetch_add(1, Relaxed);
+            while sleeps.load(Acquire) <= last || tasks::runs(ENDS) {
+                tasks::give_up::<OneWatched>();
+            }
+        },
+        stretch: &|_| {
+            tasks::claim_at_the_end::<OneWatched>(ENDS);
+        },
+        behind_it: &|_| tasks::start_claimed::<OneWatched>(ENDS, 0),
+        other: &|_| {
+            tasks::wake::<OneWatched>(ENDS);
+            tasks::give_up::<OneWatched>();
+        },
+        third: &|| {
+            sleeps.fetch_add(1, Release);
+            tasks::sleep::<OneWatched>();
+        },
+        third_ends: true,
+        at_end: &|| tasks::wake::<OneWatched>(ENDS),
+        ..Parts::NONE
+    };
+    let name = format_args!("waits_for_the_end other=ends_it");
+    stop_everywhere::<OneWatched>(tries, [2, 3], name, false, &parts);
 }
 
 /// The stretch: a task wakes the other one, which goes to sleep meanwhile.
@@ -281,37 +395,36 @@ fn loses_its_stack<W: Sharing>(tries: &mut Tries, goes_wrong: bool) {
     }
 }
 
-/// The stretch: what a task calls with interrupts on, and last it gives up while a third one is ready. At each place
-/// the timer of its own CPU comes and takes that from it, and it goes on with another one. What it has read
-/// of the first CPU must not be used then. That does harm only where the task changes: before that the
+/// Two stretches of what a task calls with interrupts on: calls that come back at once, and `give_up` while a third
+/// one is ready. One after the other, as each place begins at the start, so the time grows with the square of the
+/// places. At each place the timer of its own CPU comes and takes that from it, and it goes on with another one. What
+/// it has read of the first CPU must not be used then. That does harm only where the task changes: before that the
 /// stretch passes such a mistake.
 ///
 /// Without KVM an interrupt comes only between two blocks of instructions, and turning them off does not end
 /// one. So a mistake there never shows by chance. With the flag set each instruction is a block.
 ///
-/// These calls are in it: `wake`, `sleep` when the wakeup is there already, `claim` and `give_up`. The others are
-/// not: `sleep` without a wakeup, `sleep_until`, `claim_at_the_end` and `start_claimed`.
+/// These calls are in them: `wake`, `sleep` when the wakeup is there already, `claim` and `give_up`. The others are
+/// not: `sleep` without a wakeup, `sleep_until`, `start_claimed`, and `claim_at_the_end`, for which see
+/// `waits_for_the_end`.
 fn own_timer<W: Sharing>(tries: &mut Tries) {
     const FIRST: usize = 0;
 
-    let its_cpu = AtomicU64::new(0);
+    let [its_cpu, its_cuts] = [const { AtomicU64::new(0) }; 2];
     let parts = Parts {
         before: &|| {
             // The third one has to be inside `give_up`, and comes back from there to `trap_off`. If the timer
             // has cut it off it would come back through the handler, and the flag would be lost.
             tasks::give_up::<W>();
             its_cpu.store(tasks::cpu_of(FIRST) as u64, Relaxed);
-        },
-        stretch: &|_| {
-            // The second one finds the wakeup of the first and comes back at once.
-            tasks::wake::<W>(FIRST);
-            tasks::sleep::<W>();
-            tasks::claim::<W>(FIRST);
-            tasks::give_up::<W>();
+            its_cuts.store(tasks::cuts_of(FIRST), Relaxed);
         },
         behind_it: &|place| {
             if tasks::cpu_of(FIRST) as u64 != its_cpu.load(Relaxed) {
                 DONE_AT.store(place, Relaxed);
+            } else if tasks::cuts_of(FIRST) != its_cuts.load(Relaxed) {
+                // The third one keeps the CPU until this is done, so it cannot have come back to it.
+                WRONG_AT.store(place, Relaxed);
             }
         },
         // Has the other CPU. The third task gets the one of the first and keeps it, so the first one comes
@@ -335,8 +448,23 @@ fn own_timer<W: Sharing>(tries: &mut Tries) {
         own_timer: true,
         ..Parts::NONE
     };
-    let name = format_args!("any_call other=own_timer way={}", W::NAME);
-    stop_everywhere::<W>(tries, [2, 3], name, false, &parts);
+    let come_back = Parts {
+        stretch: &|_| {
+            // The second one finds the wakeup of the first and comes back at once.
+            tasks::wake::<W>(FIRST);
+            tasks::sleep::<W>();
+            tasks::claim::<W>(FIRST);
+        },
+        ..parts
+    };
+    let gives_up = Parts {
+        stretch: &|_| tasks::give_up::<W>(),
+        ..parts
+    };
+    for (what, parts) in [("wakes_sleeps_claims", come_back), ("gives_up", gives_up)] {
+        let name = format_args!("{what} other=own_timer way={}", W::NAME);
+        stop_everywhere::<W>(tries, [2, 3], name, false, &parts);
+    }
 }
 
 /// The last place for which the stretch was seen at its end, which is a halt or `trap_off`, with the flag
@@ -458,6 +586,7 @@ fn stop_everywhere<W: Sharing>(
     };
     let other = || {
         for place in 1.. {
+            (parts.before_other)();
             waits.store(place, Release);
             while BEGIN.load(Acquire) < place {
                 if finished.load(Acquire) {
@@ -477,6 +606,9 @@ fn stop_everywhere<W: Sharing>(
         _ => {
             while !finished.load(Acquire) {
                 (parts.third)();
+                if parts.third_ends {
+                    return;
+                }
             }
         }
     };
@@ -512,19 +644,21 @@ fn stop_everywhere<W: Sharing>(
         // The lock of the queue is held until `left`, so the second one can be done at about half of the
         // places. At some of them the machine underneath takes its CPU away.
         places / 4
-    } else if parts.own_timer {
-        // At the others it had given up already, and came back to the same CPU. The least that was seen is 498
-        // of 891.
-        places / 3
     } else {
         places / 2
     };
+    let enough_done = if parts.own_timer {
+        // In `give_up` interrupts are off at nearly all places. There the timer comes behind the switch, to the third
+        // one, and by chance the first one goes on with the same CPU or with the other one.
+        let cut_off = tasks::cuts_of(0);
+        print!(" cut_off={cut_off}");
+        cut_off >= ENOUGH
+    } else {
+        done > least_done
+    };
     let meets = W::Way::SAVED == Saved::NotLookedAt;
     tries.may_last = goes_wrong;
-    tries.ends_with(
-        as_expected && to_the_end.into_inner() && done > least_done,
-        meets,
-    );
+    tries.ends_with(as_expected && to_the_end.into_inner() && enough_done, meets);
 }
 
 pub fn trap_on() {

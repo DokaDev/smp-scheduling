@@ -14,9 +14,11 @@ smp-scheduling = { path = ".." }
 [features]
 # Only wakes the CPUs and lets each say what it is.
 wake = []
-# The tries of docs/plan.md with the other ways to keep two CPUs off one stack, and with a queue for each CPU.
+# The tries of docs/plan.md with the other ways to keep two CPUs off one stack, with a queue for each CPU, and with
+# locks and counts.
 stacks = []
 queues = []
+sleeping = []
 # Each is a run that ends in the kernel's own report.
 page-fault = []
 overflow = []

@@ -1,8 +1,8 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 .PHONY: check check-library check-kernel test boot boot-emulated boot-kvm clean
 
-# The tries of docs/plan.md once more, with other ways of the library.
-WAYS = stacks queues
+# The tries of docs/plan.md once more with other ways of the library, and those with locks and counts.
+WAYS = stacks queues sleeping
 # Each ends in a report of the kernel that is made for it.
 REPORTS = page-fault overflow reports too-long task-overflow task-too-long all-wait
 # The same, for a mistake put in on purpose or a machine that lacks something. Without KVM only.

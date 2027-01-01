@@ -119,8 +119,17 @@ impl Way for ToHalted {
     const WOKEN: Woken = Woken::ToHalted;
 }
 
+/// One queue, and others see whether a task runs.
+pub struct ShowsRunning;
+
+impl Way for ShowsRunning {
+    const QUEUES: Queues = Queues::One;
+    const SHOWS_RUNNING: bool = true;
+}
+
 sharing! {
     OneQueue => OneQueue: "one_queue" {}
+    ShowsRunning => ShowsRunning: "shows_running" {}
     NotesTooLate => NotesTooLate: "notes_too_late" {}
     Watched<NotesTooLate> => NotesTooLate: "notes_too_late" {
         const IS_WATCHED: bool = true;

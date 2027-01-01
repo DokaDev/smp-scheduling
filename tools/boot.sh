@@ -6,6 +6,7 @@
 #     wake            only wakes the CPUs, and each says what it is
 #     stacks          the same tries and some more with the other ways to keep two CPUs off one stack
 #     queues          the same with a queue for each CPU
+#     sleeping        the tries with locks and counts for which a task sleeps
 #     page-fault      the last CPU ends in the report of a page fault
 #     overflow        the stack of the last CPU runs over its end: a double fault, and the report names the stack
 #     reports         all CPUs have a page fault at the same moment, and every report that has begun comes out whole

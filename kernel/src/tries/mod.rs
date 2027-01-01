@@ -4,6 +4,7 @@
 mod interrupts;
 mod meeting;
 mod registers;
+mod sleeping;
 mod steps;
 mod wakeups;
 mod ways;
@@ -18,14 +19,14 @@ use meeting::ENOUGH;
 /// For one try with any number of CPUs. It takes a second at most, without KVM too.
 const LIMIT_US: u64 = 20_000_000;
 
-/// A CPU that has halted beside a task that it could run for so long was not only late. This can hardly fail,
-/// as most tries are over sooner, and with messages that were not sent the time was no longer than without that
-/// mistake. What notices a CPU that is not called is `waker_goes_on`, `gives_up`, `timer_calls` and the
-/// steps.
+/// A CPU that has halted beside a task that it could run for so long was not only late: nobody has called it. With
+/// one message in 100 or in 400 not sent at most 8 tries of a run showed that, mostly `ends`. What else notices it is
+/// `lost_calls`, `waker_goes_on`, `gives_up`, `timer_calls` and the steps.
 const STAYS_US: u64 = 500_000;
 
 /// A try that took longer is not as expected. The count of the timer has 32 bits and is used up after 4.29 s, so a
-/// CPU that halts wakes by then and looks into the queue. A message that was lost only costs that time. In
+/// CPU that halts wakes by then and looks into the queue. A message that was lost only costs that time. Where nothing
+/// is `Watched` nothing else shows it: `loops_then_sleeps` took 4.3 s with one message not sent. In
 /// right kernels a try took 2.5 s at most, apart from `waker_goes_on` and the steps that have to go
 /// wrong, which say so with `may_last`.
 const MOST_MS: u64 = 4000;
@@ -106,18 +107,23 @@ fn moves_fit<W: Sharing>(ran: &Ran, cpus: usize, tasks: usize) -> bool {
 fn should_be() -> u64 {
     let of = match (wake::there(), RUN) {
         (1, "stacks") => [35, 29],
-        (2, "stacks") => [108, 96],
-        (3, "stacks") => [175, 157],
-        (4 | 8, "stacks") => [233, 209],
+        (2, "stacks") => [111, 99],
+        (3, "stacks") => [178, 160],
+        (4 | 8, "stacks") => [236, 212],
         (1, "queues") => [66, 54],
         (2, "queues") => [181, 157],
         (3, "queues") => [289, 253],
         (4 | 8, "queues") => [389, 341],
+        (1, "sleeping") => [14, 14],
+        (2, "sleeping") => [41, 41],
+        (3, "sleeping") => [61, 61],
+        (4, "sleeping") => [81, 81],
+        (8, "sleeping") => [101, 101],
         (1, _) => [16, 16],
-        (2, _) => [56, 52],
-        (3, _) => [89, 83],
-        (4, _) => [122, 114],
-        (8, _) => [155, 145],
+        (2, _) => [57, 53],
+        (3, _) => [90, 84],
+        (4, _) => [123, 115],
+        (8, _) => [156, 146],
         _ => [0, 0],
     };
     of[usize::from(!cpu::is_emulated())]
@@ -127,6 +133,8 @@ const RUN: &str = if cfg!(feature = "stacks") {
     "stacks"
 } else if cfg!(feature = "queues") {
     "queues"
+} else if cfg!(feature = "sleeping") {
+    "sleeping"
 } else {
     "without_a_name"
 };
@@ -145,6 +153,8 @@ pub fn all() -> bool {
     } else if cfg!(feature = "queues") {
         ways::with_own_queues(&mut tries);
         steps::with_own_queues(&mut tries);
+    } else if cfg!(feature = "sleeping") {
+        sleeping::all(&mut tries);
     } else {
         // In `registers` nothing is `Watched`, so that comes last.
         wakeups::all(&mut tries);
