@@ -36,7 +36,7 @@ pub enum Which {
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum From {
-    /// From the longest queue.
+    /// From the longest queue. Of equally long ones the first after the own number.
     Longest,
     /// From the next CPU that has any, in the order of the numbers.
     Next,
@@ -47,8 +47,9 @@ pub enum From {
 pub struct Evens {
     /// So many turns lie between.
     pub every: usize,
-    /// It takes half of the difference, rounded up, if that is at least so much. With 1 a task that is
-    /// too many goes round, with 2 it stays where it is.
+    /// It takes half of the difference, rounded down but at least one, if the difference is at least so
+    /// much. With 1 a task that is too many goes round, with 2 it stays where it is. What a CPU runs
+    /// counts too. That of the others cannot be seen: each is taken to run one.
     pub from: usize,
 }
 
@@ -59,7 +60,8 @@ pub enum Woken {
     WhereItRan,
     /// To the CPU that wakes it.
     WhereItIsWoken,
-    /// To one that has halted, first of all the one that ran it last. If there is none, to that one.
+    /// To one that has halted: the one that ran it last, or the one that wakes it, or the first one. If
+    /// there is none, to the one that ran it last.
     ToHalted,
 }
 

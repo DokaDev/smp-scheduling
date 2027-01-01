@@ -55,7 +55,6 @@ impl Named {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-#[allow(dead_code)]
 pub enum Extent {
     All,
     /// All orders of steps too, but that takes longer than seconds.
@@ -173,7 +172,7 @@ fn shared<W: Way>() -> Vec<Named> {
             2,
         )
         .long(),
-        tasks::<W, 3, 2>("3 CPUs from the start", [&[Sleep], &[Wake(0)]]).long(),
+        tasks::<W, 3, 2>(FROM_THE_START, [&[Sleep], &[Wake(0)]]).long(),
     ]);
     cases
 }
@@ -228,6 +227,16 @@ ways! {
     }
 }
 
+const FROM_THE_START: &str = "3 CPUs from the start";
+
+/// Too many orders with these ways.
+fn by_chance<W: Way>(runs: usize) -> Named {
+    Named {
+        extent: Extent::Chance(runs),
+        ..tasks::<W, 3, 2>("3 CPUs from the start, by chance", [&[Sleep], &[Wake(0)]])
+    }
+}
+
 /// The same with a fence on each side. The search by the rules of the language keeps every fence, so only
 /// those with few of them run there.
 fn shared_with_fences<W: Way>() -> Vec<Named> {
@@ -240,7 +249,9 @@ fn shared_with_fences<W: Way>() -> Vec<Named> {
         true => case,
         false => case.only_x86(),
     };
-    shared::<W>().into_iter().map(only_x86).collect()
+    let mut cases = shared::<W>();
+    cases.retain(|case| case.name != FROM_THE_START);
+    cases.into_iter().map(only_x86).collect()
 }
 
 /// With evening out. More CPUs and tasks than these have more plain words than the search can hold.
@@ -419,13 +430,15 @@ pub fn parts() -> Vec<Part> {
     ));
     let mut half = shared_with_fences::<TakingHalf>();
     half.push(tasks::<TakingHalf, 2, 3>("2 CPUs, takes two", [&[], &[], &[]]).only_x86());
+    let mut taking = shared_with_fences::<Taking>();
+    taking.push(by_chance::<Taking>(20_000));
     vec![
         part("one-queue", one_queue),
         part("passed-over", shared::<PassedOver>()),
         part("waited-for", shared::<WaitedFor>()),
         part("lock-held", shared::<LockHeld>()),
         part("fixed", fixed),
-        part("taking", shared_with_fences::<Taking>()),
+        part("taking", taking),
         part("taking-half", half),
         part("taking-newest", shared_with_fences::<TakingNewest>()),
         part(

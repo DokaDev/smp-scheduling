@@ -365,7 +365,8 @@ impl<M: Memory, L: Lock<M>, W: Way, const CPUS: usize, const TASKS: usize>
         if matches!(W::WOKEN, Woken::ToHalted)
             && let Some(cpu) = self.claim_halted([last, self.cpu], |_| true)
         {
-            return self.put(task, cpu).and(self.message(cpu));
+            self.insert(task, cpu);
+            return self.message(cpu);
         }
         self.put(task, last)
     }
@@ -571,6 +572,10 @@ impl<M: Memory, L: Lock<M>, W: Way, const CPUS: usize, const TASKS: usize>
 
     /// The next one for this CPU, out of its queue or that of another one.
     fn take(&self, why: Why, now: Time) -> Option<usize> {
+        // Whoever puts one in from now on calls this CPU, or it looks once more before it halts.
+        if matches!(why, Why::Idle) && Self::IN_WORDS {
+            self.note_awake();
+        }
         if let Some(evens) = W::EVENS
             && self.evens_at().is_some_and(|time| time <= now)
         {
@@ -591,10 +596,6 @@ impl<M: Memory, L: Lock<M>, W: Way, const CPUS: usize, const TASKS: usize>
 
     fn take_own(&self, was_idle: bool) -> Option<usize> {
         let queue = self.queue();
-        if was_idle && Self::IN_WORDS {
-            self.note_awake();
-        }
-        // Whoever puts one in now calls this CPU, or it looks once more before it halts.
         if !Self::ONE && (Self::IN_WORDS || !was_idle) && queue.length.load(Relaxed) == 0 {
             return None;
         }
@@ -748,6 +749,9 @@ impl<M: Memory, L: Lock<M>, W: Way, const CPUS: usize, const TASKS: usize>
         let first = self.locked(self.queue(), |queue| {
             // SAFETY: as above, and the queue behind the lock.
             unsafe {
+                if !Self::IN_WORDS {
+                    self.awake_in(queue);
+                }
                 while let Some(task) = me.hands.take_first(links) {
                     queue.tasks.append(links, task);
                     count += 1;
@@ -786,23 +790,7 @@ impl<M: Memory, L: Lock<M>, W: Way, const CPUS: usize, const TASKS: usize>
                 self.call_from(queue, self.all.tasks[task].last.read())
             });
         }
-        let queue = &self.all.queues[on];
-        let halted = self.locked(queue, |queue| {
-            // SAFETY: as above.
-            unsafe {
-                queue.tasks.append(|task| self.links(task), task);
-                queue.length.store(queue.length.load(Relaxed) + 1, Relaxed);
-                if Self::IN_WORDS {
-                    return false;
-                }
-                let halted = queue.halted.read() != 0;
-                if halted {
-                    queue.halted.write(0);
-                }
-                halted
-            }
-        });
-        if halted {
+        if self.insert(task, on) {
             return self.message(on);
         }
         if !Self::IN_WORDS {
@@ -820,6 +808,25 @@ impl<M: Memory, L: Lock<M>, W: Way, const CPUS: usize, const TASKS: usize>
             Some(cpu) => self.message(cpu),
             None => Calls::NOBODY,
         }
+    }
+
+    /// With a queue for each CPU. Returns whether this one has to be called, if that is noted in the queue.
+    fn insert(&self, task: usize, on: usize) -> bool {
+        self.locked(&self.all.queues[on], |queue| {
+            // SAFETY: as in `put`.
+            unsafe {
+                queue.tasks.append(|task| self.links(task), task);
+                queue.length.store(queue.length.load(Relaxed) + 1, Relaxed);
+                if Self::IN_WORDS {
+                    return false;
+                }
+                let halted = queue.halted.read() != 0;
+                if halted {
+                    queue.halted.write(0);
+                }
+                halted
+            }
+        })
     }
 
     /// One of the CPUs that wait for a message about this queue, and it does not wait any more.
