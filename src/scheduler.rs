@@ -5,7 +5,7 @@
 //! from `next` to `left`, it belongs to the CPU that leaves it.
 
 use core::marker::PhantomData;
-use core::sync::atomic::Ordering::{AcqRel, Acquire, Relaxed, Release, SeqCst};
+use core::sync::atomic::Ordering::{self, AcqRel, Acquire, Relaxed, Release, SeqCst};
 
 use smp_locks::Lock;
 use smp_locks::memory::{Memory, Plain, Word};
@@ -312,6 +312,10 @@ impl<M: Memory, L: Lock<M>, W: Way, const CPUS: usize, const TASKS: usize>
             if let Why::SleepsUntil(until) = why {
                 self.sleeps_until(task, until);
             }
+        }
+        if let (Why::Ends, Some(task)) = (why, old) {
+            // Otherwise it is the next task with this number that gets into trouble.
+            self.is_in_no_list_of_times(task, Relaxed);
         }
         let then = match why {
             Why::Ends => SET_FREE,
@@ -1146,13 +1150,17 @@ impl<M: Memory, L: Lock<M>, W: Way, const CPUS: usize, const TASKS: usize>
         wakeups.load(Relaxed) != 0 && wakeups.fetch_add(ASLEEP, Acquire) != 0
     }
 
-    fn sleeps_until(&self, task: usize, until: Time) {
-        let timed = &self.all.tasks[task].timed;
+    fn is_in_no_list_of_times(&self, task: usize, order: Ordering) {
         assert!(
-            timed.load(Acquire) == 0,
+            self.all.tasks[task].timed.load(order) == 0,
             "task {task} is still in a list of times, somebody else has woken it"
         );
-        timed.store(1, Relaxed);
+    }
+
+    fn sleeps_until(&self, task: usize, until: Time) {
+        // Acquire: `later` is free again.
+        self.is_in_no_list_of_times(task, Acquire);
+        self.all.tasks[task].timed.store(1, Relaxed);
         // SAFETY: as in `due`.
         unsafe {
             self.all.tasks[task].until.write(until);

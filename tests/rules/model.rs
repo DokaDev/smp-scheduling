@@ -231,7 +231,6 @@ impl Rules {
         (!self.queues[own].is_empty()).then(|| self.queues[own].remove(0))
     }
 
-    /// Each of the others is taken to run one task more than lie in its queue.
     /// From `every - around` to `every + around`. Xorshift with a product at the end, each CPU has its own.
     fn draw(&mut self, cpu: usize, evens: Evens) -> usize {
         const FACTOR: u64 = 0x2545_f491_4f6c_dd1d;
@@ -246,6 +245,7 @@ impl Rules {
         evens.every - evens.around + drawn as usize % (2 * evens.around + 1)
     }
 
+    /// Each of the others is taken to run one task more than lie in its queue.
     fn even_out(&mut self, cpu: usize, why: Why, evens: Evens) {
         let Some(other) = self.longest(cpu) else {
             return;
