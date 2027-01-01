@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
-.PHONY: check check-library check-kernel test boot clean
+.PHONY: check check-library check-kernel test boot boot-emulated boot-kvm clean
 
 # The tries of docs/plan.md once more, with other ways of the library.
 WAYS = stacks queues
@@ -26,8 +26,14 @@ check-kernel:
 test:
 	./dev cargo test
 
-# In QEMU with the loader of uefi-elf-loader. Needs /dev/kvm; tools/boot.sh tcg does not.
-boot:
+# In QEMU with the loader of uefi-elf-loader, first without KVM: only there two CPUs may meet on one stack
+# on purpose. The second half needs /dev/kvm.
+boot: boot-emulated boot-kvm
+
+boot-emulated:
+	for run in "" $(WAYS); do for cpus in 1 2 3 4 8; do tools/boot.sh tcg $$cpus $$run || exit 1; done; done
+
+boot-kvm:
 	for run in "" stacks; do for cpus in 1 2 3 4 8; do tools/boot.sh kvm $$cpus $$run || exit 1; done; done
 	for run in $(REPORTS); do tools/boot.sh kvm 8 $$run || exit 1; done
 
