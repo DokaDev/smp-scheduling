@@ -71,7 +71,7 @@ pub struct Thing {
 }
 
 pub struct Rules {
-    one: bool,
+    pub one: bool,
     pub takes: Option<Takes>,
     evens: Option<Evens>,
     woken: Woken,

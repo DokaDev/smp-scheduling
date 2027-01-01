@@ -30,7 +30,8 @@ fn rows<const AROUND: usize>(start: Time) -> Vec<Vec<usize>> {
         let mut now = start;
         let draw = |_| {
             assert_eq!(here.next(Why::Idle, now), Next::Same);
-            let again = here.evens_at().expect("it compares");
+            // SAFETY: as above.
+            let again = unsafe { scheduler.evens_at(cpu) }.expect("it compares");
             let turns = (again - now) / TURN;
             now = again;
             turns

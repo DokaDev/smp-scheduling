@@ -66,6 +66,11 @@ pub enum Step {
     TakeOnce(After),
     /// Notes in the list that it waits, and does not look.
     Note,
+    /// Has the lock and looks whether something was given. If not, it notes that it waits, gives the lock
+    /// back and sleeps. Otherwise it gives it back.
+    NoteUnlessGiven(After),
+    LeaveList,
+    WakeFirst,
     /// Looks in a loop as long as the holder runs, then `Take(Free)`.
     LoopThenTake,
     /// Adds 1 to a plain word, a read and a write.
@@ -346,17 +351,28 @@ impl<W: Way, const CPUS: usize, const TASKS: usize> Machine<W, CPUS, TASKS> {
             }
             Step::GiveNumberBack(other) => self.send(here.give_back(other)),
             Step::Take(after) => return unless(self.take(here, after)),
-            Step::GiveBack(After::Free) => self.send(self.free.give_back(here)),
-            Step::GiveBack(After::HandedOver) => self.send(self.handed.give_back(here)),
-            Step::GiveBack(After::HandedOverAfterOne) => {
-                self.send(self.after_one.give_back(here));
-            }
+            Step::GiveBack(after) => self.give_back(here, after),
             Step::TakeOnce(after) => {
                 if !self.take(here, after) {
                     return Then::Leaves(Why::Sleeps);
                 }
             }
             Step::Note => self.waiters.enter(here),
+            Step::NoteUnlessGiven(after) => {
+                // SAFETY: that the lock orders it is what is tried.
+                let given = unsafe { self.given.read() } != 0;
+                if !given {
+                    self.waiters.enter(here);
+                }
+                self.give_back(here, after);
+                if !given {
+                    return Then::Leaves(Why::Sleeps);
+                }
+            }
+            Step::LeaveList => {
+                self.waiters.leave(here);
+            }
+            Step::WakeFirst => self.send(self.waiters.wake_first(here)),
             Step::LoopThenTake => {
                 while self.free.holder_runs(here) {
                     Explored::pause();
@@ -391,6 +407,14 @@ impl<W: Way, const CPUS: usize, const TASKS: usize> Machine<W, CPUS, TASKS> {
             After::HandedOver => self.handed.take(here),
             After::HandedOverAfterOne => self.after_one.take(here),
         }
+    }
+
+    fn give_back(&self, here: &Here<'_, Explored, L, W, CPUS, TASKS>, after: After) {
+        self.send(match after {
+            After::Free => self.free.give_back(here),
+            After::HandedOver => self.handed.give_back(here),
+            After::HandedOverAfterOne => self.after_one.give_back(here),
+        });
     }
 
     fn start_over(&self, here: &Here<'_, Explored, L, W, CPUS, TASKS>, task: usize) {

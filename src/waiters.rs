@@ -8,6 +8,9 @@
 //!
 //! When it runs again it looks again, with the same call. A wakeup that was meant for something else
 //! then does no harm: the task is still in the list and keeps its place.
+//!
+//! If the thing is behind a `SleepingLock`, a task that has the lock and does not find it goes on like
+//! this: `enter`, give the lock back, sleep, `leave` whatever that says, take the lock, look again.
 
 use smp_locks::Lock;
 use smp_locks::memory::Memory;
@@ -51,8 +54,8 @@ impl<M: Memory, L: Lock<M>, const CPUS: usize> Waiters<M, L, CPUS> {
     };
 
     /// The running task waits. It has to look again, and then either `leave` or sleep. A task waits in one
-    /// list at a time: until it has left this one, or was woken and has slept, it takes no `SleepingLock`
-    /// and no `Count`, also not to look again.
+    /// list at a time: until it has left this one, also after it has slept, it takes no `SleepingLock` and no
+    /// `Count`. The wakeup can have been meant for something else, and then it is still in this list.
     pub fn enter<W: Way, const TASKS: usize>(&self, here: &Here<'_, M, L, W, CPUS, TASKS>) {
         let waits = self.enter_unless(here, || false);
         debug_assert!(waits);
@@ -91,7 +94,9 @@ impl<M: Memory, L: Lock<M>, const CPUS: usize> Waiters<M, L, CPUS> {
     }
 
     /// The running task does not wait any more. `false` if somebody has taken it out already: then its
-    /// wakeup has come or is about to come, and it has to sleep once to use it up.
+    /// wakeup has come or is about to come. If it has not slept since `enter`, it has to sleep once to use
+    /// that up. If it has, it must not: perhaps that was this wakeup. One that is left over only ends a
+    /// later sleep too early.
     pub fn leave<W: Way, const TASKS: usize>(&self, here: &Here<'_, M, L, W, CPUS, TASKS>) -> bool {
         let task = here.running().expect("a task waits");
         // SAFETY: behind the lock.

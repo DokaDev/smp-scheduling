@@ -60,8 +60,9 @@ pub enum Why {
     /// until a time again or ends before the first time has come, that stops with a message.
     SleepsUntil(Time),
     /// The running task has ended. Its number and its stack are free after `left`. It is in no list of
-    /// those who wait, and if a lock has woken it, it has asked for that again. Otherwise this stops with a
-    /// message.
+    /// those who wait, and if a lock has woken it, it has asked for that again. This stops with a message
+    /// if it is still in a list, or if a lock that is handed over after one has woken it for the first
+    /// time. Otherwise nobody notices it, and others that wait for the lock can sleep for good.
     Ends,
     /// No task runs on this CPU.
     Idle,

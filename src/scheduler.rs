@@ -232,6 +232,16 @@ impl<M: Memory, L: Lock<M>, W: Way, const CPUS: usize, const TASKS: usize>
             Place::Ready
         }
     }
+
+    /// For a report. When this CPU compares its queue with the others again, at the earliest. If it has
+    /// stopped in the middle of that, up to `2 * around` turns too early or too late.
+    ///
+    /// # Safety
+    /// As for `place`.
+    pub unsafe fn evens_at(&self, cpu: usize) -> Option<Time> {
+        // SAFETY: nobody else uses what belongs to that CPU, as the caller says.
+        unsafe { self.here(cpu) }.evens_at()
+    }
 }
 
 /// A CPU and the tasks. See [`Scheduler::here`].
@@ -619,8 +629,8 @@ impl<M: Memory, L: Lock<M>, W: Way, const CPUS: usize, const TASKS: usize>
         time.saturating_add(turn.saturating_mul(turns))
     }
 
-    /// When this CPU compares its queue with the others again. For a report and for tests.
-    pub fn evens_at(&self) -> Option<Time> {
+    /// When this CPU compares its queue with the others again.
+    fn evens_at(&self) -> Option<Time> {
         let evens = W::EVENS?;
         // SAFETY: only this CPU uses it.
         let evened = unsafe { self.me().evened.read() };

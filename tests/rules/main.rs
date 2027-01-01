@@ -118,8 +118,10 @@ impl<W: Way, const CPUS: usize, const TASKS: usize> Compared<W, CPUS, TASKS> {
                 self.now
             );
         }
+        // With one queue a CPU that had halted, and wakes in an interrupt, takes the first one itself.
+        let itself = ready > 0 && self.rules.one && mem::take(&mut self.rules.cpus[cpu].noted);
         assert!(
-            called.len() <= ready,
+            called.len() + usize::from(itself) <= ready,
             "{what}: {ready} ready, calls {called:?}"
         );
         let mut chosen = mem::take(&mut self.rules.chosen);
@@ -171,7 +173,8 @@ impl<W: Way, const CPUS: usize, const TASKS: usize> Compared<W, CPUS, TASKS> {
         let next = here.next(why, self.now);
         let rules = self.rules.next(cpu, why, self.now);
         let next = self.same(cpu, &format!("next, {why:?}"), next, rules);
-        let evens_at = here.evens_at();
+        // SAFETY: as in `step`, and no other CPU does anything.
+        let evens_at = unsafe { self.library.evens_at(cpu) };
         let allowed = self.rules.evens_at(cpu, evens_at);
         self.same(cpu, "compares again", evens_at, allowed);
         // The other forms let nobody else in before that.

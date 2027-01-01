@@ -11,9 +11,9 @@ use crate::flows::Case;
 use crate::machine::After::{Free, HandedOver, HandedOverAfterOne};
 use crate::machine::How::{AtOnce, Counted, LookThenNote, NoteThenLook};
 use crate::machine::Step::{
-    Add, Claim, Get, Give, GiveBack, GiveNumberBack, GiveOne, GiveUp, LoopThenTake, LoopUntil,
-    Note, Set, SetAndWakeAll, Sleep, SleepUntil, StartAfterTheEnd, StartAgain, Take, TakeOnce,
-    TakeOne, Wait, WaitForTheEnd, Wake,
+    Add, Claim, Get, Give, GiveBack, GiveNumberBack, GiveOne, GiveUp, LeaveList, LoopThenTake,
+    LoopUntil, Note, NoteUnlessGiven, Set, SetAndWakeAll, Sleep, SleepUntil, StartAfterTheEnd,
+    StartAgain, Take, TakeOnce, TakeOne, Wait, WaitForTheEnd, Wake, WakeFirst,
 };
 use crate::machine::{Machine, Steps};
 
@@ -142,6 +142,43 @@ fn begun<W: Way, const CPUS: usize, const TASKS: usize>(
 
 /// The one that wakes keeps its CPU until the other one has run: no other CPU may stay halted.
 const NO_CPU_TO_SPARE: [Steps; 2] = [&[Sleep, Set], &[Wake(0), LoopUntil(1)]];
+
+/// One waits for what the other one gives behind a sleeping lock. It is woken twice, and nobody meant the
+/// first time. So it asks three times at most.
+const BEHIND_FREE: [Steps; 2] = [
+    &[
+        Take(Free),
+        NoteUnlessGiven(Free),
+        LeaveList,
+        Take(Free),
+        NoteUnlessGiven(Free),
+        LeaveList,
+        Take(Free),
+        Get,
+        GiveBack(Free),
+    ],
+    &[Wake(0), Take(Free), Give, GiveBack(Free), WakeFirst],
+];
+const BEHIND_AFTER_ONE: [Steps; 2] = [
+    &[
+        Take(HandedOverAfterOne),
+        NoteUnlessGiven(HandedOverAfterOne),
+        LeaveList,
+        Take(HandedOverAfterOne),
+        NoteUnlessGiven(HandedOverAfterOne),
+        LeaveList,
+        Take(HandedOverAfterOne),
+        Get,
+        GiveBack(HandedOverAfterOne),
+    ],
+    &[
+        Wake(0),
+        Take(HandedOverAfterOne),
+        Give,
+        GiveBack(HandedOverAfterOne),
+        WakeFirst,
+    ],
+];
 
 /// All keep their CPU until every one of them has run.
 const EACH_KEEPS: [Steps; 3] = [
@@ -508,7 +545,7 @@ fn sleeping() -> Vec<Named> {
 }
 
 /// Each with more than 300,000 states.
-const LARGE: [(&str, &str); 24] = [
+const LARGE: [(&str, &str); 26] = [
     ("one-queue", "3 CPUs, each keeps its CPU"),
     ("passed-over", "3 CPUs, each keeps its CPU"),
     ("waited-for", "3 CPUs, each keeps its CPU"),
@@ -528,6 +565,8 @@ const LARGE: [(&str, &str); 24] = [
     ("both", "2 CPUs, 3 give up"),
     ("both", "2 CPUs, there and back"),
     ("both", "2 CPUs, there and back, spread"),
+    ("waiters", "behind a lock"),
+    ("waiters", "behind a lock, handed over after one"),
     ("waiters", "two wait, note, then look"),
     ("sleeping", "free, 3 tasks"),
     ("sleeping", "handed over, 3 tasks"),
@@ -604,6 +643,8 @@ pub fn parts() -> Vec<Part> {
                     [&[Wait(NoteThenLook)], &[SetAndWakeAll]],
                 ),
                 tasks::<OneQueue, 2, 2>("at once", [&[Wait(AtOnce)], &[SetAndWakeAll]]),
+                tasks::<OneQueue, 2, 2>("behind a lock", BEHIND_FREE),
+                tasks::<OneQueue, 2, 2>("behind a lock, handed over after one", BEHIND_AFTER_ONE),
                 tasks::<OneQueue, 2, 3>(
                     "two wait, note, then look",
                     [
