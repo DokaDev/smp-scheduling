@@ -21,6 +21,8 @@ With taking: one task or half of them, the one that has waited longest or the on
 
 Evening out: with and without the rule that a task that was moved is not moved again before it has run, unless the other CPU has nothing else. Without it the simulation has a task that goes from queue to queue and never runs, with 5 tasks on 2 CPUs that compare after every turn. With it no task got nothing, for 1 to 8 turns between two looks and five numbers of tasks and CPUs. So the rule is on unless a try says otherwise. With taking it is not needed: the CPU runs the oldest one that it has taken at once.
 
+The time between two looks is fixed, or has a part by chance, as in [one of the kernels](existing-kernels.md). With a fixed one it can be the same task each time that gets less.
+
 The queues are behind locks. The list with two ends [without a lock](papers.md#taking-work-from-another-cpu) is left out: its owner goes on with what came last, here the one that has waited longest runs next.
 
 Where a woken task goes: where it ran last, to the CPU that wakes it, or to one that has nothing to do and only otherwise where it ran last.
@@ -33,7 +35,8 @@ Within a queue the next one is always the one that has waited longest, and all t
 - A stack is used by one CPU at a time.
 - No CPU stays halted while a task is ready that it could run, except with the way "fixed", and with evening out alone until the CPU compares the next time.
 - A wakeup that had to wake a task has done so once.
-- Who waits for a lock gets it if everybody who has it gives it back.
+- Who waits for a lock that is handed over gets it if everybody who has it gives it back. If it is left free for anybody, a woken task can come too late any number of times.
+- A task that sleeps until a time is woken by nobody else meanwhile. Who breaks that gets a report.
 
 ## What is tried
 
@@ -50,11 +53,12 @@ Within a queue the next one is always the one that has waited longest, and all t
 | a message is sent only to a CPU that has noted that it has nothing to do | none is missing |
 | two CPUs take from each other at the same moment | nobody waits for good, each task is there once |
 | one task, and seven CPUs that have nothing to do | it runs, and is not carried around. With evening out it can be: a CPU sees how long the queue of another one is, not whether that one runs something |
-| all tasks begin on one CPU | fixed: the others have nothing to do. Otherwise all CPUs have work after one turn at the latest |
-| 3 tasks on 2 CPUs that never give up | fixed: one gets twice as much as the other two. One queue: equal to within a turn |
+| all tasks begin on one CPU | fixed: the others have nothing to do. Otherwise all CPUs have work after one turn at the latest, with evening out alone after the time between two looks |
+| 3 tasks on 2 CPUs that never give up | fixed and taking: one gets twice as much as the other two. One queue: equal to within a turn |
 | a task ends while another one waits for its end | the stack is used again only after the CPU has left it |
 | a lock that lets sleep, 2 to 32 tasks on 1 to 8 CPUs | no addition lost, all tasks end |
 | the same, handed to the next one, or free for anybody | anybody: more turns, some wait long. Handed over: in order, and every turn costs a wakeup |
+| the same, free, but handed to a task that was woken once and did not get it | nearly as many turns as free, and nobody waits for good |
 | wait in a loop for a while, then sleep. The holder is not running | the loop ends at once if the one who waits can see that |
 | two tasks wait for each other | noticed: nobody is ready, and no wakeup can come any more |
 
