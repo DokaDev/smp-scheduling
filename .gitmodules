@@ -1,0 +1,6 @@
+[submodule "uefi-elf-loader"]
+	path = uefi-elf-loader
+	url = https://github.com/DokaDev/uefi-elf-loader.git
+[submodule "smp-locks"]
+	path = smp-locks
+	url = https://github.com/DokaDev/smp-locks.git
