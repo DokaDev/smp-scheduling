@@ -191,6 +191,8 @@ pub struct Own {
     halt_ended: AtomicU64,
     /// How often a turn was over and the task went on, although more tasks were there than CPUs.
     went_on: AtomicU64,
+    /// When it looked for its first task, after all CPUs that take part had come.
+    came: AtomicU64,
     /// When the next interrupt of `interrupted` is due.
     next_interrupt: AtomicU64,
     watched: WatchedCpu,
@@ -223,6 +225,7 @@ impl Own {
             halt_began: AtomicU64::new(0),
             halt_ended: AtomicU64::new(0),
             went_on: AtomicU64::new(0),
+            came: AtomicU64::new(0),
             next_interrupt: AtomicU64::new(u64::MAX),
             watched: WatchedCpu {
                 leaves: AtomicUsize::new(MAIN),
@@ -379,6 +382,8 @@ pub struct Ran {
     pub turns: u64,
     pub moves: u64,
     pub cuts: u64,
+    /// The shortest turn that the timer has ended, or `u64::MAX`.
+    pub shortest_cut: u64,
     /// The fewest moves of a task.
     pub least_moves: u64,
     /// Of the turns that the timer has ended, whether one was shorter than a turn.
@@ -398,6 +403,11 @@ fn all_cpus(of: fn(&Own) -> &AtomicU64) -> u64 {
 /// How often a CPU wanted to go to a stack that another one had not left, since `on`. See `Watched`.
 pub fn met_count() -> u64 {
     all_cpus(|own| &own.watched.met)
+}
+
+/// When this CPU looked for its first task in the last run. All begin when the last one has come.
+pub fn came(cpu: usize) -> u64 {
+    CPUS[cpu].tasks.came.load(Relaxed)
 }
 
 /// How often CPUs have halted for want of work since `on`.
@@ -546,6 +556,7 @@ fn begin<W: Sharing>(
         cuts: all(|task| &task.cuts).sum(),
         least_moves: all(|task| &task.moves).min().unwrap_or(0),
         cut_too_early: all(|task| &task.shortest_cut).any(|cut| cut < turn),
+        shortest_cut: all(|task| &task.shortest_cut).min().unwrap_or(u64::MAX),
         halts: halt_count(),
         went_on: all_cpus(|own| &own.went_on),
         between: all_cpus(|own| &own.watched.between),
@@ -557,6 +568,7 @@ fn until_all_ended<W: Sharing>() {
     let own = cpu::this();
     let next_interrupt = &own.tasks.next_interrupt;
     cpu::interrupts_off();
+    own.tasks.came.store(cpu::now(), Relaxed);
     let interval = INTERVAL.load(Relaxed);
     if interval > 0 {
         next_interrupt.store(cpu::now() + interval, Relaxed);
@@ -575,6 +587,8 @@ fn until_all_ended<W: Sharing>() {
         }
         let mut halts = false;
         let mut waits_for_others = false;
+        // Before it notes that it halts: from then on it is called.
+        let calls = own.calls.load(Acquire);
         act::<W>(|me| {
             halts = me.about_to_halt();
             let due = due(me);
@@ -599,10 +613,12 @@ fn until_all_ended<W: Sharing>() {
             own.tasks.halt_ended.store(cpu::now(), Release);
             if W::IS_WATCHED {
                 let watched = &own.tasks.watched;
-                let called = watched.called.load(Relaxed);
-                let is_called = called > own.tasks.halt_began.load(Relaxed);
+                let is_called = own.calls.load(Acquire) != calls;
                 // Otherwise it was the timer, and nothing has lasted too long.
-                let since = if is_called { called } else { cpu::now() };
+                let since = match is_called {
+                    true => watched.called.load(Relaxed),
+                    false => cpu::now(),
+                };
                 watched.looked.store(since, Relaxed);
                 look_at_clock(watched);
             }
@@ -626,7 +642,7 @@ pub fn act<W: Sharing>(what: impl FnOnce(&Me<'_, W>) -> Calls) {
     let me = unsafe { W::all().here(cpu::this().number()) };
     what(&me).for_each(|cpu| {
         if W::IS_WATCHED {
-            CPUS[cpu].tasks.watched.called.store(cpu::now(), Release);
+            CPUS[cpu].tasks.watched.called.store(cpu::now(), Relaxed);
         }
         apic::call_one(cpu);
     });
@@ -910,8 +926,8 @@ extern "C" fn timer<W: Sharing>(rip: u64) {
         // Not always the same: tasks that repeat something would be interrupted at the same place each time.
         let next = now + interval + now % (interval / 4);
         // If that had passed already when it was set, this handler takes longer than the interval, and the
-        // task has not got on by one instruction. With KVM that was seen for 2 ms, with 65 us for a handler
-        // that mostly takes 9. So now the task gets more time than all that took.
+        // task has not got on by one instruction. With KVM that was seen for 2 ms: a handler that mostly
+        // takes 20 us took more than 65. So now the task gets more time than all that took.
         let has_passed = cpu.set_too_late.load(Relaxed) > 0;
         let more = if has_passed { 2 * (now - was_next) } else { 0 };
         next_interrupt.store(next + more, Relaxed);
@@ -1042,6 +1058,9 @@ pub fn start_claimed<W: Sharing>(number: usize, on: usize) {
     // that, it has been waited for.
     let stack_pointer = unsafe { first(Stack::Task(number), first_turn::<W>) };
     task.stack_pointer.store(stack_pointer, Relaxed);
+    for counter in [&task.turns, &task.watched.sleeps, &task.watched.wakeups] {
+        counter.store(0, Relaxed);
+    }
     task.has_ended.store(false, Relaxed);
     task.lost_by.store(0, Relaxed);
     task.lost_at.store(null_mut(), Relaxed);
@@ -1078,16 +1097,32 @@ fn halts(cpu: usize) -> bool {
     own.halt_began.load(Acquire) > own.halt_ended.load(Acquire)
 }
 
-/// Whether it does, and nobody has called it since. Only with `Watched`.
+/// Whether it does, all calls to it have come, and the same halt goes on nevertheless. That takes a while to
+/// see: a CPU that was called has counted that some instructions before it notes that the halt is over. And
+/// a message comes some time after it was counted.
 pub fn halts_uncalled(cpu: usize) -> bool {
-    let own = &CPUS[cpu].tasks;
-    halts(cpu) && own.watched.called.load(Acquire) < own.halt_began.load(Acquire)
+    const GOES_ON_US: u64 = 1000;
+
+    let begin = cpu::now();
+    let cpu = &CPUS[cpu];
+    let halt = || {
+        let all_have_come = cpu.calls_seen.load(Acquire) == cpu.calls.load(Acquire);
+        (halts(cpu.number()) && all_have_come).then(|| cpu.tasks.halt_began.load(Relaxed))
+    };
+    let first = halt();
+    while first.is_some() && halt() == first {
+        if cpu::now() - begin > apic::from_us(GOES_ON_US) {
+            return true;
+        }
+        gets_on();
+        core::hint::spin_loop();
+    }
+    false
 }
 
-/// Whether this task has lost the CPU by sleeping, and has none.
-pub fn sleeps(number: usize) -> bool {
-    let runs = |cpu: &Cpu| cpu.tasks.running.load(Acquire) == number;
-    OF_TASKS[number].lost_by.load(Relaxed) == SLEEPING && !CPUS.iter().any(runs)
+/// Where this task runs, or ran last.
+pub fn cpu_of(task: usize) -> usize {
+    OF_TASKS[task].cpu.load(Relaxed)
 }
 
 /// For a report: what each CPU waits for that takes part, and where each task is. The library is only asked

@@ -3,7 +3,11 @@
 
 use core::arch::{asm, global_asm};
 use core::fmt::Write;
-use core::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use core::ptr::null_mut;
+use core::sync::atomic::{
+    AtomicPtr, AtomicU64,
+    Ordering::{Relaxed, Release},
+};
 
 use crate::cpu::{self, REPORTS};
 use crate::report;
@@ -12,15 +16,19 @@ use crate::stacks::Stack;
 
 /// Of the exceptions.
 const COUNT: usize = 32;
-pub const DEBUG: u64 = 1;
+const DEBUG: u64 = 1;
 const NMI: u64 = 2;
 pub const DOUBLE_FAULT: u64 = 8;
 const MACHINE_CHECK: u64 = 18;
 pub const PAGE_FAULT: u64 = 14;
 
 /// Two words for each vector. One without a gate ends in a general protection fault, and the error
-/// code has the vector from bit 3 on.
-static GATES: [AtomicU64; 256 * 2] = [const { AtomicU64::new(0) }; 256 * 2];
+/// code has the vector from bit 3 on. Aligned, so that no gate lies across two lines of the cache.
+///
+/// All are written before the other CPUs start, and never again: a CPU may read a gate in parts.
+#[repr(align(16))]
+struct Gates([AtomicU64; 256 * 2]);
+static GATES: Gates = Gates([const { AtomicU64::new(0) }; 256 * 2]);
 
 const NAMES: [&str; COUNT] = [
     "DE", "DB", "NMI", "BP", "OF", "BR", "UD", "NM", "DF", "9", "TS", "NP", "SS", "GP", "PF", "15",
@@ -151,6 +159,50 @@ pub(crate) use interrupt_entry;
 
 interrupt_entry!(nmi_entry, report::nmi);
 
+/// What the CPU pushes for an exception without an error code.
+#[repr(C)]
+pub struct Interrupted {
+    pub rip: u64,
+    cs: u64,
+    pub rflags: u64,
+    rsp: u64,
+    ss: u64,
+}
+
+/// What a debug exception calls, a `DebugHandler`, or null: then it ends in a report as the others do.
+static HANDLES_DEBUG: AtomicPtr<()> = AtomicPtr::new(null_mut());
+type DebugHandler = extern "C" fn(&mut Interrupted);
+
+/// Called while no CPU traps.
+pub fn handle_debug(handler: Option<DebugHandler>) {
+    let handler = handler.map_or(null_mut(), |handler| handler as *mut ());
+    HANDLES_DEBUG.store(handler, Release);
+}
+
+/// 5 and 9 words: the stack is aligned for the call.
+#[unsafe(naked)]
+extern "C" fn debug_entry() {
+    core::arch::naked_asm!(
+        "push rax",
+        "mov rax, [rip + {handler}]",
+        "test rax, rax",
+        "jz 2f",
+        "push rcx", "push rdx", "push rsi", "push rdi",
+        "push r8", "push r9", "push r10", "push r11",
+        "cld",
+        "lea rdi, [rsp + 9 * 8]",
+        "call rax",
+        "pop r11", "pop r10", "pop r9", "pop r8",
+        "pop rdi", "pop rsi", "pop rdx", "pop rcx", "pop rax",
+        "iretq",
+        "2:",
+        "pop rax",
+        "jmp exception_entries + {vector} * 16",
+        handler = sym HANDLES_DEBUG,
+        vector = const DEBUG,
+    )
+}
+
 /// Fills the table. Before the other CPUs start.
 pub fn start() {
     for vector in 0..COUNT as u64 {
@@ -161,12 +213,13 @@ pub fn start() {
         set_gate(vector, exception_entry(vector), stack);
     }
     set_gate(NMI, nmi_entry as *const () as u64, segments::NMI_STACK);
+    set_handler(DEBUG, debug_entry);
     load();
 }
 
 /// Of the CPU that runs this.
 pub fn load() {
-    let table = Table::new(&GATES);
+    let table = Table::new(&GATES.0);
     // SAFETY: the table is static and all gates lead to entries that are there.
     unsafe {
         asm!("lidt [{}]", in(reg) &table, options(readonly, nostack, preserves_flags));
@@ -177,12 +230,7 @@ fn exception_entry(vector: u64) -> u64 {
     &raw const exception_entries as u64 + vector * 16
 }
 
-/// This exception ends in a report again, after `set_handler`.
-pub fn report(vector: u64) {
-    set_gate(vector, exception_entry(vector), 0);
-}
-
-/// `entry` is one of `interrupt_entry`, or ends with `iretq` in another way.
+/// `entry` is one of `interrupt_entry`, or ends with `iretq` in another way. Before the other CPUs start.
 pub fn set_handler(vector: u64, entry: extern "C" fn()) {
     set_gate(vector, entry as *const () as u64, 0);
 }
@@ -196,8 +244,8 @@ fn set_gate(vector: u64, entry: u64, stack: u8) {
         | 0x8e << 40
         | (entry >> 16 & 0xffff) << 48;
     let gate = vector as usize * 2;
-    GATES[gate].store(low, Relaxed);
-    GATES[gate + 1].store(entry >> 32, Relaxed);
+    GATES.0[gate].store(low, Relaxed);
+    GATES.0[gate + 1].store(entry >> 32, Relaxed);
 }
 
 extern "C" fn exception(frame: &Frame, cr2: u64) -> ! {

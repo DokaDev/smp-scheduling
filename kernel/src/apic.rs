@@ -6,12 +6,16 @@
 
 use core::arch::asm;
 use core::arch::x86_64::__cpuid;
-use core::sync::atomic::{AtomicPtr, AtomicU64, Ordering::Relaxed};
+use core::sync::atomic::{
+    AtomicPtr, AtomicU64,
+    Ordering::{Acquire, Relaxed, Release},
+};
 
 use crate::cpu::{self, CPUS, MOST, read, write};
 use crate::exceptions::{interrupt_entry, set_handler};
 use crate::machine::{self, out8};
-use crate::{report, tasks};
+use crate::report::{self, Limit};
+use crate::tasks;
 
 /// Vectors. The old controller gets 0x20 to 0x2f.
 pub const TIMER: u64 = 0x40;
@@ -85,7 +89,7 @@ pub fn start() {
     // can still raise its line 7 with all lines masked have gates.
     unsafe { move_old_controller() };
     start_own();
-    measure();
+    measure(0);
 }
 
 /// Of the CPU that runs this.
@@ -106,14 +110,16 @@ pub fn start_own() {
 }
 
 /// Both rates against the interval timer, which has a known one. It takes two in a row that fit each other:
-/// with a wrong one the timer comes too early or too late all the time.
-fn measure() {
+/// with a wrong one the timer comes too early or too late all the time. To see it fail, the first
+/// counter gets so many per cent more with each measurement.
+pub fn measure(faster: u64) {
     /// So far apart may they be, in millionths. Without the pairs below it was 310 at most, and 9200 once.
     const MOST_APART: u64 = 500;
 
     let mut before = measure_once();
-    for _ in 0..5 {
-        let steps = measure_once();
+    for number in 1..=5 {
+        let mut steps = measure_once();
+        steps[0] += steps[0] * faster * number / 100;
         let [one, other] = [before[0] * steps[1], steps[0] * before[1]];
         let apart = scale(one.abs_diff(other), 1_000_000, one);
         if apart <= MOST_APART {
@@ -126,7 +132,10 @@ fn measure() {
         }
         before = steps;
     }
-    panic!("the rates of the time stamp counter and of the timer do not fit each other");
+    report::limit(
+        Limit::Rates,
+        format_args!("the rates of the time stamp counter and of the timer do not fit each other"),
+    );
 }
 
 /// The steps of the time stamp counter and of the timer in 50 ms.
@@ -182,14 +191,18 @@ pub fn set_timer(time: u64) {
     };
     own.set_too_late.store(in_a_row, Relaxed);
     own.most_too_late.fetch_max(in_a_row, Relaxed);
-    assert!(
-        in_a_row <= MOST_SET_TOO_LATE,
-        "the timer was set to a time that has passed {in_a_row} times in a row, now one of {} us ago for \
-         {}. Its handler began {} us ago",
-        to_us(now - time),
-        tasks::who_asked_for(time),
-        to_us(now - own.timer_came.load(Relaxed))
-    );
+    if in_a_row > MOST_SET_TOO_LATE {
+        report::limit(
+            Limit::SetTooLate,
+            format_args!(
+                "the timer was set to a time that has passed {in_a_row} times in a row, now one of {} us \
+                 ago for {}. Its handler began {} us ago",
+                to_us(now - time),
+                tasks::who_asked_for(time),
+                to_us(now - own.timer_came.load(Relaxed))
+            ),
+        );
+    }
     let [clock, timer] = STEPS.each_ref().map(|steps| steps.load(Relaxed));
     // A count of 0 would stop the timer.
     let count = (scale(steps, timer, clock) + 1).min(u64::from(u32::MAX));
@@ -210,7 +223,11 @@ pub fn timer_came(rip: u64) -> Option<(u64, u64)> {
     let now = cpu::now();
     end_of_interrupt();
     own.timer_came.store(now, Relaxed);
-    own.timer_set.store(0, Relaxed);
+    let was_set = own.timer_set.swap(0, Relaxed);
+    if was_set > 0 && own.set_too_late.load(Relaxed) == 0 {
+        let late = now.saturating_sub(was_set);
+        own.timer_late.fetch_max(late, Relaxed);
+    }
     let timers = own.timers.load(Relaxed) + 1;
     own.timers.store(timers, Relaxed);
     if now - own.counted_since.load(Relaxed) > from_us(COUNTED_MS * 1000) {
@@ -218,10 +235,12 @@ pub fn timer_came(rip: u64) -> Option<(u64, u64)> {
         own.timers_before.store(timers, Relaxed);
     }
     let lately = timers - own.timers_before.load(Relaxed);
-    assert!(
-        lately <= MOST_TIMERS,
-        "the timer came {lately} times in {COUNTED_MS} ms"
-    );
+    if lately > MOST_TIMERS {
+        report::limit(
+            Limit::TooOften,
+            format_args!("the timer came {lately} times in {COUNTED_MS} ms"),
+        );
+    }
     let deadline = own.deadline.load(Relaxed);
     if deadline == 0 {
         return None;
@@ -244,14 +263,14 @@ extern "C" fn timer_without_tasks(rip: u64) {
 static HANDLES_TIMER: AtomicPtr<()> = AtomicPtr::new(timer_without_tasks as *mut ());
 
 extern "C" fn timer(rip: u64) {
-    let handler = HANDLES_TIMER.load(Relaxed);
+    let handler = HANDLES_TIMER.load(Acquire);
     // SAFETY: only functions of this type are written there.
     let handler: extern "C" fn(u64) = unsafe { core::mem::transmute(handler) };
     handler(rip);
 }
 
 pub fn handle_timer(handler: extern "C" fn(u64)) {
-    HANDLES_TIMER.store(handler as *mut (), Relaxed);
+    HANDLES_TIMER.store(handler as *mut (), Release);
 }
 
 pub fn handle_timer_without_tasks() {
@@ -261,7 +280,9 @@ pub fn handle_timer_without_tasks() {
 /// Only ends the halt. The CPU then looks for what it is called for.
 extern "C" fn call(_: u64) {
     end_of_interrupt();
-    let received = &cpu::this().received;
+    let own = cpu::this();
+    own.calls_seen.store(own.calls.load(Acquire), Release);
+    let received = &own.received;
     received.store(received.load(Relaxed) + 1, Relaxed);
 }
 
@@ -325,6 +346,7 @@ pub fn call_one(cpu: usize) {
         let all = sent_count();
         assert!(all <= MOST_SENT.load(Relaxed), "{all} messages were sent");
     }
+    CPUS[cpu].calls.fetch_add(1, Release);
     send(u64::from(CPUS[cpu].id.load(Relaxed)) << 32 | CALL);
 }
 
@@ -342,6 +364,13 @@ pub fn most_timers() -> u64 {
 /// The longest row of times that had passed when a CPU set its timer to them.
 pub fn most_too_late() -> u64 {
     let all = CPUS.iter().map(|cpu| cpu.most_too_late.load(Relaxed));
+    all.max().unwrap_or(0)
+}
+
+/// The latest that a timer came, of all CPUs, since this was asked last. If a CPU halts for too long beside
+/// work it tells a timer that came late from one that nobody has set.
+pub fn latest_timer() -> u64 {
+    let all = CPUS.iter().map(|cpu| cpu.timer_late.swap(0, Relaxed));
     all.max().unwrap_or(0)
 }
 

@@ -8,7 +8,7 @@
 //!
 //! Turns have no end here, so no CPU compares the queues: `evening_out` is the same as `fixed`.
 
-use core::arch::{asm, naked_asm};
+use core::arch::asm;
 use core::fmt::Arguments;
 use core::sync::atomic::{
     AtomicBool, AtomicU64,
@@ -23,7 +23,7 @@ use smp_scheduling::way::{
 use super::meeting::ENOUGH;
 use super::wakeups::{List, Waits};
 use super::{LIMIT_US, Tries};
-use crate::exceptions::{self, set_handler};
+use crate::exceptions::{Interrupted, handle_debug};
 use crate::tasks::{self, HaltsTooLate, NO_END, Sharing, TakingHalf, ToHalted, Watched};
 use crate::{apic, cpu, wake};
 
@@ -33,7 +33,7 @@ pub fn all(tries: &mut Tries) {
     if wake::there() < 2 {
         return;
     }
-    set_handler(exceptions::DEBUG, after_instruction);
+    handle_debug(Some(after_instruction));
     sleeps::<OneQueue>(tries, false);
     sleeps::<NotesTooLate>(tries, true);
     sleeps::<HaltsTooLate>(tries, true);
@@ -48,7 +48,7 @@ pub fn all(tries: &mut Tries) {
     if cpu::is_emulated() {
         loses_its_stack::<Watched<NothingWaitsForLeft>>(tries, true);
     }
-    exceptions::report(exceptions::DEBUG);
+    handle_debug(None);
 }
 
 /// The same for the other ways to keep two CPUs off one stack.
@@ -56,11 +56,11 @@ pub fn with_one_queue(tries: &mut Tries) {
     if wake::there() < 2 {
         return;
     }
-    set_handler(exceptions::DEBUG, after_instruction);
+    handle_debug(Some(after_instruction));
     of_way::<Watched<PassedOver>>(tries);
     of_way::<Watched<WaitedFor>>(tries);
     of_way::<Watched<LockHeld>>(tries);
-    exceptions::report(exceptions::DEBUG);
+    handle_debug(None);
 }
 
 /// The same with a queue for each CPU.
@@ -68,14 +68,14 @@ pub fn with_own_queues(tries: &mut Tries) {
     if wake::there() < 2 {
         return;
     }
-    set_handler(exceptions::DEBUG, after_instruction);
+    handle_debug(Some(after_instruction));
     of_way::<Watched<Taking>>(tries);
     of_way::<Watched<TakingHalf>>(tries);
     of_way::<Watched<ToHalted>>(tries);
     // Here no other CPU gets the task.
     sleeps::<Watched<Fixed>>(tries, false);
     sleeps::<Watched<EveningOut>>(tries, false);
-    exceptions::report(exceptions::DEBUG);
+    handle_debug(None);
 }
 
 fn of_way<W: Sharing>(tries: &mut Tries) {
@@ -175,7 +175,7 @@ fn two_wake(tries: &mut Tries) {
         behind_it: &|place| {
             let begin = cpu::now();
             while slept.load(Acquire) < 2 * place {
-                if cpu::now() - begin > apic::from_us(50_000) {
+                if cpu::now() - begin > apic::from_us(50_000) && (0..3).any(tasks::halts_uncalled) {
                     WRONG_AT.store(place, Relaxed);
                     tasks::call_all_others();
                     return;
@@ -303,19 +303,33 @@ fn stop_everywhere<W: Sharing>(
         counter.store(0, Relaxed);
     }
     OTHER_HALTS.store(parts.other_halts, Relaxed);
-    // One that comes back later than this was not woken. If that is expected at many places, sooner.
+    let [cpus, count] = counts;
+    // For one that comes back later than this it looks why. If that is expected at many places, sooner.
+    // Either a CPU halts that nobody has called since: then the wakeup was lost. Or there is none, and the
+    // other CPU is only late.
     let limit = apic::from_us(if goes_wrong { 5000 } else { 50_000 });
-    let comes_back = |place: u64, is_back: &dyn Fn() -> bool| {
+    let [late, latest, late_cpu] = [const { AtomicU64::new(0) }; 3];
+    let comes_back = |place: u64, other: usize, is_back: &dyn Fn() -> bool| {
         let begin = cpu::now();
+        let [mut is_late, mut is_lost] = [false; 2];
         while !is_back() {
-            if cpu::now() - begin > limit {
-                WRONG_AT.store(place, Relaxed);
-                (parts.rescue)();
-                while !is_back() {
-                    core::hint::spin_loop();
+            if !is_lost && cpu::now() - begin > limit {
+                if (0..cpus).any(tasks::halts_uncalled) {
+                    is_lost = true;
+                    WRONG_AT.store(place, Relaxed);
+                    (parts.rescue)();
+                } else {
+                    is_late = true;
                 }
             }
             core::hint::spin_loop();
+        }
+        if is_late && !is_lost {
+            late.fetch_add(1, Relaxed);
+            let time = cpu::now() - begin;
+            if time > latest.fetch_max(time, Relaxed) {
+                late_cpu.store(tasks::cpu_of(other) as u64, Relaxed);
+            }
         }
     };
     let [waits, behind, looked] = [const { AtomicU64::new(0) }; 3];
@@ -341,7 +355,7 @@ fn stop_everywhere<W: Sharing>(
             BEGIN.store(place, Release);
             (parts.behind_it)(place);
             behind.store(place, Release);
-            comes_back(place, &|| looked.load(Acquire) >= place);
+            comes_back(place, 1, &|| looked.load(Acquire) >= place);
             let is_wrong = WRONG_AT.load(Relaxed) == place;
             let was_done = DONE_AT.load(Relaxed) == place;
             if is_wrong && was_done {
@@ -375,11 +389,10 @@ fn stop_everywhere<W: Sharing>(
             }
             (parts.other)(place);
             DONE.store(place, Release);
-            comes_back(place, &|| behind.load(Acquire) >= place);
+            comes_back(place, 0, &|| behind.load(Acquire) >= place);
             looked.store(place, Release);
         }
     };
-    let [cpus, count] = counts;
     let work = |task| match task {
         0 => stepped(),
         1 => other(),
@@ -401,19 +414,31 @@ fn stop_everywhere<W: Sharing>(
     if wrong > 0 {
         print!(" from={first:#x} to={last:#x}");
     }
+    let late = late.into_inner();
+    if late > 0 {
+        print!(
+            " late={late} latest_us={} waited_for_cpu={}",
+            apic::to_us(latest.into_inner()),
+            late_cpu.into_inner()
+        );
+    }
     let as_expected = if goes_wrong {
         wrong >= ENOUGH
     } else {
         ran.ended == count && wrong + wrong_later == 0
     };
-    let often_enough = if parts.other_waits {
-        done > 0
+    let least_done = if parts.other_waits {
+        0
+    } else if W::SAVED == Saved::LockHeld {
+        // The lock of the queue is held until `left`, so the second one can be done at about half of the
+        // places. At some of them the machine underneath takes its CPU away.
+        places / 4
     } else {
-        done > places / 2
+        places / 2
     };
     let meets = W::SAVED == Saved::NotLookedAt;
     tries.ends_with(
-        as_expected && to_the_end.into_inner() && often_enough,
+        as_expected && to_the_end.into_inner() && done > least_done,
         meets,
     );
 }
@@ -434,50 +459,25 @@ pub fn trap_off() {
     }
 }
 
-/// What the CPU pushes.
-#[repr(C)]
-struct Frame {
-    rip: u64,
-    cs: u64,
-    rflags: u64,
-    rsp: u64,
-    ss: u64,
-}
-
-/// Handler of the debug exception. 5 and 9 words: the stack is aligned for the call.
-#[unsafe(naked)]
-extern "C" fn after_instruction() {
-    naked_asm!(
-        "push rax", "push rcx", "push rdx", "push rsi", "push rdi",
-        "push r8", "push r9", "push r10", "push r11",
-        "cld",
-        "lea rdi, [rsp + 9 * 8]",
-        "call {step}",
-        "pop r11", "pop r10", "pop r9", "pop r8",
-        "pop rdi", "pop rsi", "pop rdx", "pop rcx", "pop rax",
-        "iretq",
-        step = sym step,
-    )
-}
-
-extern "C" fn step(frame: &mut Frame) {
+/// Handler of the debug exception.
+extern "C" fn after_instruction(at: &mut Interrupted) {
     const STI: u8 = 0xfb;
     const HLT: u8 = 0xf4;
 
     let place = STEPS.load(Relaxed) + 1;
     STEPS.store(place, Relaxed);
     if place == CHOSEN.load(Relaxed) {
-        frame.rflags &= !TRAP;
-        ADDRESS.store(frame.rip, Relaxed);
+        at.rflags &= !TRAP;
+        ADDRESS.store(at.rip, Relaxed);
         let_other_begin(place);
         return;
     }
     // SAFETY: the next instructions of the kernel. They can be read, and are not the last of its image.
-    let next = unsafe { (frame.rip as *const [u8; 2]).read_unaligned() };
+    let next = unsafe { (at.rip as *const [u8; 2]).read_unaligned() };
     // With the flag set the CPU may not halt. And behind `sti` the exception would let an interrupt in
     // that otherwise waits for the `hlt`.
     if next[0] == HLT || next == [STI, HLT] {
-        frame.rflags &= !TRAP;
+        at.rflags &= !TRAP;
         AT_END.store(CHOSEN.load(Relaxed), Release);
         BEGIN.store(CHOSEN.load(Relaxed), Release);
     }

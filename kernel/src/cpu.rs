@@ -68,6 +68,12 @@ pub struct Cpu {
     pub counted_since: AtomicU64,
     pub set_too_late: AtomicU64,
     pub most_too_late: AtomicU64,
+    /// How late its timer came at most, if the time had not passed when it was set. See `apic::latest_timer`.
+    pub timer_late: AtomicU64,
+    /// How often others have called it, which they count before they send the message, and how often of that
+    /// it has seen. Two messages can become one.
+    pub calls: AtomicU64,
+    pub calls_seen: AtomicU64,
     /// How many messages it has sent, and how many have come.
     pub sent: AtomicU64,
     pub received: AtomicU64,
@@ -124,6 +130,9 @@ impl Cpu {
             counted_since: AtomicU64::new(0),
             set_too_late: AtomicU64::new(0),
             most_too_late: AtomicU64::new(0),
+            timer_late: AtomicU64::new(0),
+            calls: AtomicU64::new(0),
+            calls_seen: AtomicU64::new(0),
             sent: AtomicU64::new(0),
             received: AtomicU64::new(0),
             controller: [const { AtomicU64::new(0) }; 3],
@@ -290,6 +299,18 @@ pub fn stop() -> ! {
 pub fn now() -> u64 {
     // SAFETY: every x86_64 CPU has the counter, and CR4.TSD does not bind the kernel.
     unsafe { _rdtsc() }
+}
+
+/// The time between what comes before this in the program and what comes behind it. The instruction alone
+/// is not ordered with the reads around it: it can take the time before an earlier read has its value,
+/// and a later one can begin first.
+pub fn now_in_order() -> u64 {
+    // SAFETY: every x86_64 CPU has the instruction, and it only waits.
+    let fence = || unsafe { asm!("lfence", options(nostack, preserves_flags)) };
+    fence();
+    let now = now();
+    fence();
+    now
 }
 
 /// Whether QEMU runs without KVM, so that the CPU is a program.

@@ -251,6 +251,7 @@ fn all_on_one<W: Sharing>(tries: &mut Tries, cpus: usize) {
                 .any(|time| time.load(Relaxed) == u64::MAX)
     };
     let end = cpu::now() + apic::from_us(super::STAYS_US);
+    apic::latest_timer();
     let ran = begin.run::<W>("all_on_one", LIMIT_US, TURN_US, &|task| {
         while tasks::ran_of(task) < apic::from_us(TURN_US * TURNS)
             || some_wait() && cpu::now() < end
@@ -263,12 +264,17 @@ fn all_on_one<W: Sharing>(tries: &mut Tries, cpus: usize) {
     let had_work = first.iter().filter(|time| **time != u64::MAX).count();
     let times = || first.iter().filter(|time| **time != u64::MAX);
     let latest = times().max().unwrap_or(&0) - times().min().unwrap_or(&0);
+    // If a CPU was late: whether it was so when it looked for the first time, and whether a timer was.
+    let came = || (0..cpus).map(tasks::came);
+    let came_apart = came().max().unwrap_or(0) - came().min().unwrap_or(0);
     print!(
         "ALL_ON_ONE way={} cpus={cpus} tasks={tasks} ended={} had_work={had_work} latest_us={} \
-         turn_us={TURN_US} moves={}",
+         began_apart_us={} timer_late_us={} turn_us={TURN_US} moves={}",
         W::NAME,
         ran.ended,
         apic::to_us(latest),
+        apic::to_us(came_apart),
+        apic::to_us(apic::latest_timer()),
         ran.moves
     );
     tries.ends(ran.ended == tasks && had_work == if shares { cpus } else { 1 });

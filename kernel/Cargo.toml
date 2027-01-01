@@ -25,6 +25,10 @@ too-long = []
 task-overflow = []
 task-too-long = []
 all-wait = []
+# The same, without KVM only: what they do is a mistake.
+timer-too-late = []
+timer-too-often = []
+rates = []
 
 # There is no test harness without an operating system.
 [[bin]]

@@ -8,6 +8,7 @@ use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
 use smp_scheduling::way::OneQueue;
 
 use super::{LIMIT_US, Tries, counts, moves_fit};
+use crate::apic;
 use crate::known::{self, ALL, FLAGS};
 use crate::switch::switch;
 use crate::tasks::{self, NO_END, Sharing, TASKS};
@@ -114,6 +115,9 @@ pub fn giving_up<W: Sharing>(tries: &mut Tries, cpus: usize, tasks: usize) {
 
 pub fn cut_off<W: Sharing>(tries: &mut Tries, cpus: usize, tasks: usize) {
     const TURN_US: u64 = 50;
+    /// A timer that is always late would change nothing else here. The machine underneath can make one turn
+    /// longer, but not all of them. The shortest had 78 us at most, in 142 tries.
+    const MOST_SHORTEST_US: u64 = 3 * TURN_US;
     const CUTS: u64 = 10;
     /// Of the loop of two instructions in which a task is cut off: longer than a turn.
     const LOOPS: u64 = 200_000;
@@ -134,12 +138,14 @@ pub fn cut_off<W: Sharing>(tries: &mut Tries, cpus: usize, tasks: usize) {
         }
     });
     let wrong = wrong.into_inner();
+    let shortest = if ran.cuts > 0 { ran.shortest_cut } else { 0 };
     print!(
-        "REGISTERS how=cut_off way={} cpus={cpus} tasks={tasks} ended={} cuts={} went_on={} moves={} \
-         least_moves={} wrong={wrong}",
+        "REGISTERS how=cut_off way={} cpus={cpus} tasks={tasks} ended={} cuts={} shortest_cut_us={} \
+         went_on={} moves={} least_moves={} wrong={wrong}",
         W::NAME,
         ran.ended,
         ran.cuts,
+        apic::to_us(shortest),
         ran.went_on,
         ran.moves,
         ran.least_moves
@@ -149,6 +155,7 @@ pub fn cut_off<W: Sharing>(tries: &mut Tries, cpus: usize, tasks: usize) {
             && ran.cuts >= least * tasks as u64
             && moves_fit::<W>(&ran, cpus, tasks)
             && !ran.cut_too_early
+            && (least == 0 || shortest < apic::from_us(MOST_SHORTEST_US))
             && wrong == 0,
     );
 }

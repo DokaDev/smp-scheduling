@@ -28,6 +28,21 @@ pub const TOO_LONG: u64 = 256;
 /// The same. The address is then the number of tasks that have not ended.
 pub const ALL_WAIT: u64 = 257;
 
+/// The same. The address is then a `Limit`.
+pub const LIMIT: u64 = 258;
+
+/// What the kernel looks at all the time, or at the start, and does not go on with if it is not right.
+#[derive(Clone, Copy)]
+#[repr(u64)]
+pub enum Limit {
+    /// A CPU has set its timer to a time that had passed, again and again.
+    SetTooLate,
+    /// The timer of a CPU came too often.
+    TooOften,
+    /// Two measurements of the clocks are too far from each other.
+    Rates,
+}
+
 /// From now on this exception, with an address in this range, is what the run is made for, and at least
 /// so many CPUs have to report it.
 pub fn expect(vector: u64, addresses: core::ops::Range<u64>, cpus: usize) {
@@ -215,6 +230,13 @@ pub fn all_wait(left: usize) -> ! {
             run::name()
         )
     })
+}
+
+pub fn limit(which: Limit, what: fmt::Arguments) -> ! {
+    let own = cpu::this();
+    own.expected
+        .store(is_expected(LIMIT, which as u64), Relaxed);
+    end(|text| writeln!(text, "LIMIT cpu={} {what}", own.number()))
 }
 
 #[panic_handler]

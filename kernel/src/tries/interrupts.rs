@@ -8,7 +8,11 @@ use smp_scheduling::way::OneQueue;
 use super::meeting::{ENOUGH, Edge, MOST_ROUNDS, NO_ANSWER_US, work};
 use super::{LIMIT_US, Tries, counts, turn_if_needed};
 use crate::tasks::{self, HaltsTooLate, NO_END, Sharing, TASKS, Watched};
-use crate::{apic, cpu};
+use crate::{apic, clocks, cpu};
+
+/// Of many interrupts the one that is the least late is not later than this. It was 50 us at most, in 156
+/// tries.
+const MOST_LATE_US: u64 = 500;
 
 pub fn all(tries: &mut Tries) {
     for cpus in counts() {
@@ -32,10 +36,11 @@ pub fn all(tries: &mut Tries) {
 /// CPUs that is done again until the timer was due between two tasks often enough.
 pub fn woken_by_interrupts<W: Sharing>(tries: &mut Tries, cpus: usize, tasks: usize) {
     const WAKEUPS: usize = 800;
-    const EVERY_US: u64 = 20;
     const OFTEN_ENOUGH: u64 = 10;
     const MOST_BLOCKS: u64 = 50;
 
+    // With KVM the handler takes 20 us in the middle, and the tasks need some time in between.
+    let every_us = if cpu::is_emulated() { 20 } else { 40 };
     let sleepers = tasks / 2;
     let sleeps = WAKEUPS / sleepers;
     let given = AtomicUsize::new(0);
@@ -68,7 +73,7 @@ pub fn woken_by_interrupts<W: Sharing>(tries: &mut Tries, cpus: usize, tasks: us
     while blocks == 0 || tasks > cpus && between < OFTEN_ENOUGH && blocks < MOST_BLOCKS {
         given.store(0, Relaxed);
         awake.store(0, Relaxed);
-        let ran = tasks::interrupted(EVERY_US, &wakes, || {
+        let ran = tasks::interrupted(every_us, &wakes, || {
             let turn_us = turn_if_needed::<W>();
             tasks::on::<W>(cpus, tasks, "interrupts", LIMIT_US, turn_us, &work)
         });
@@ -92,11 +97,14 @@ pub fn woken_by_interrupts<W: Sharing>(tries: &mut Tries, cpus: usize, tasks: us
     tries.ends(all_ended && often_enough && wrong == 0);
 }
 
-/// How late it was says something about the timer and the machine underneath, and is only printed.
+/// How late the latest was says something about the machine underneath, and is only printed. But that one
+/// does not make all of them late. A task can have moved, so it may find a time that is earlier by as much
+/// as the clocks are apart.
 pub fn until_a_time<W: Sharing>(tries: &mut Tries, cpus: usize, tasks: usize) {
     const SLEEPS: u64 = 20;
 
     let [too_early, latest] = [const { AtomicU64::new(0) }; 2];
+    let least = AtomicU64::new(u64::MAX);
     let turn_us = turn_if_needed::<W>();
     let ran = tasks::on::<W>(cpus, tasks, "until_a_time", LIMIT_US, turn_us, &|task| {
         for sleep in 0..SLEEPS {
@@ -104,24 +112,31 @@ pub fn until_a_time<W: Sharing>(tries: &mut Tries, cpus: usize, tasks: usize) {
             let us = (task as u64 * 7 + sleep * 13) % 32 * 10;
             let time = cpu::now() + apic::from_us(us);
             tasks::sleep_until::<W>(time);
-            match cpu::now().checked_sub(time) {
-                Some(late) => latest.fetch_max(late, Relaxed),
-                None => too_early.fetch_add(1, Relaxed),
-            };
+            let now = cpu::now_in_order();
+            if now + clocks::apart() < time {
+                too_early.fetch_add(1, Relaxed);
+            }
+            let late = now.saturating_sub(time);
+            latest.fetch_max(late, Relaxed);
+            // One whose time had passed already has not waited for the timer.
+            if us > 0 {
+                least.fetch_min(late, Relaxed);
+            }
         }
     });
-    let [too_early, latest] = [too_early, latest].map(AtomicU64::into_inner);
+    let [too_early, latest, least] = [too_early, latest, least].map(AtomicU64::into_inner);
     print!(
         "SLEEPS_UNTIL way={} cpus={cpus} tasks={tasks} ended={} sleeps={} moves={} halts={} \
-         latest_us={} too_early={too_early}",
+         least_late_us={} latest_us={} too_early={too_early}",
         W::NAME,
         ran.ended,
         SLEEPS * tasks as u64,
         ran.moves,
         ran.halts,
+        apic::to_us(least),
         apic::to_us(latest),
     );
-    tries.ends(ran.ended == tasks && too_early == 0);
+    tries.ends(ran.ended == tasks && too_early == 0 && least < apic::from_us(MOST_LATE_US));
 }
 
 /// One CPU and one task, which sleeps. The interrupt that wakes it is steered to where the CPU has left the
@@ -141,6 +156,7 @@ fn before_the_halt<W: Sharing>(tries: &mut Tries, interrupts_on: &str, lies_expe
     let found_running = AtomicBool::new(false);
     let [rounds, ran, lay, late] = [const { AtomicU64::new(0) }; 4];
     let [due, too_late, latest] = [const { AtomicU64::new(0) }; 3];
+    let least = AtomicU64::new(u64::MAX);
     let wakes = || {
         if asleep.swap(false, Relaxed) {
             let now = cpu::now();
@@ -148,6 +164,7 @@ fn before_the_halt<W: Sharing>(tries: &mut Tries, interrupts_on: &str, lies_expe
             let after = now - due.load(Relaxed);
             too_late.fetch_add(after, Relaxed);
             latest.fetch_max(after, Relaxed);
+            least.fetch_min(after, Relaxed);
             found_running.store(cpu::this().tasks.running() == 0, Relaxed);
             tasks::wake::<W>(0);
         }
@@ -193,16 +210,18 @@ fn before_the_halt<W: Sharing>(tries: &mut Tries, interrupts_on: &str, lies_expe
         })
     });
     let [rounds, ran, lay, late] = [rounds, ran, lay, late].map(AtomicU64::into_inner);
-    let [too_late, latest] = [too_late, latest].map(|time| apic::to_us(time.into_inner()));
+    let [too_late, latest, least] =
+        [too_late, latest, least].map(|time| apic::to_us(time.into_inner()));
     print!(
         "BEFORE_THE_HALT interrupts_on={interrupts_on} rounds={rounds} task_still_ran={ran} \
-         lay_in_queue={lay} late={late} interrupts_late_by_us={} latest_us={latest}",
+         lay_in_queue={lay} late={late} interrupts_late_by_us={} least_us={least} latest_us={latest}",
         too_late / rounds
     );
     let both_sides = (rounds / 10..rounds - rounds / 10).contains(&ran);
-    tries.ends(if lies_expected {
+    let as_expected = if lies_expected {
         lay >= ENOUGH
     } else {
         lay == 0 && both_sides
-    });
+    };
+    tries.ends(as_expected && least < MOST_LATE_US);
 }

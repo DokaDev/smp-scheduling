@@ -243,7 +243,7 @@ impl Waits {
 
 /// In each pair one task waits for what the other one makes ready, in a list of its own. The other one
 /// steers close to the moment at which the first one looks: earlier if it had to wait, later if it found
-/// what it waits for. If no answer comes although the other one sleeps and nobody was called for it, the
+/// what it waits for. If no answer comes, nobody was called for it and the CPU on which it slept halts, the
 /// wakeup was lost. Then it wakes once more, and that finds the task in the list.
 fn looks_and_notes(tries: &mut Tries, cpus: usize, pairs: usize, waits: Waits) {
     #[repr(align(128))]
@@ -295,15 +295,16 @@ fn looks_and_notes(tries: &mut Tries, cpus: usize, pairs: usize, waits: Waits) {
                 calls
             });
             let begin = cpu::now();
-            let mut is_late = false;
+            let [mut is_late, mut is_lost] = [false; 2];
             let has_answered = || pair.answered.load(Acquire) >= 2 * round;
             while !has_answered() {
-                if !is_late && cpu::now() - begin > apic::from_us(NO_ANSWER_US) {
-                    is_late = true;
-                    if nobody_called && tasks::sleeps(waiting) {
+                if !is_lost && cpu::now() - begin > apic::from_us(NO_ANSWER_US) {
+                    if nobody_called && tasks::halts_uncalled(tasks::cpu_of(waiting)) {
+                        is_lost = true;
                         lost.fetch_add(1, Relaxed);
                         tasks::act::<OneQueue>(|me| pair.list.wake_first(me));
-                    } else {
+                    } else if !is_late {
+                        is_late = true;
                         late.fetch_add(1, Relaxed);
                     }
                 }

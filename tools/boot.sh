@@ -13,6 +13,10 @@
 #     task-overflow   a task runs over the end of its stack, on another CPU than the one it began on
 #     task-too-long   one task loops and one sleeps for good: the report says where both are
 #     all-wait        two tasks wait for each other. That is seen when the last CPU halts, not at the end of the time
+# Without KVM only, as what they do is a mistake. Each ends in a report of the limit for it:
+#     timer-too-late  a handler sets the timer to a time that has passed, again and again
+#     timer-too-often the handler of the timer is called again at once, all the time
+#     rates           each measurement of the clocks differs from the one before
 # Runs on the host. Exit status 0 only if the kernel reported success and has found as many CPUs as the
 # machine has. It has room for 8, others are counted and stopped. Leaves build/kernel/boot.log.
 # BUILD=no        starts what was built before

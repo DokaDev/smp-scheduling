@@ -7,6 +7,7 @@
 mod machine;
 mod apic;
 mod boot_info;
+mod clocks;
 mod cpu;
 mod exceptions;
 mod known;
@@ -20,9 +21,10 @@ mod tasks;
 mod tries;
 mod wake;
 
-use core::arch::naked_asm;
+use core::arch::{asm, naked_asm};
 
 use boot_info::BootInfo;
+use report::Limit;
 use smp_scheduling::way::OneQueue;
 use stacks::{STACKS, STRIDE};
 
@@ -60,6 +62,7 @@ extern "C" fn main(info: *const BootInfo) -> ! {
     let woken = wake::all(info);
     let mut good = wake::print(&woken);
     on_purpose(info);
+    good &= clocks::compare();
     if !cfg!(feature = "wake") {
         good &= tries::all();
     }
@@ -149,6 +152,38 @@ fn on_purpose(info: &BootInfo) {
             _ => tasks::give_up::<OneQueue>(),
         });
     }
+    if cfg!(feature = "timer-too-late") {
+        assert!(cpu::is_emulated(), "a run without KVM");
+        let limit = Limit::SetTooLate as u64;
+        report::expect(report::LIMIT, limit..limit + 1, 1);
+        apic::handle_timer(set_too_late);
+        run::on(&[last], "timer_too_late", 1_000_000, &|_| {
+            apic::set_timer(cpu::now());
+            loop {
+                core::hint::spin_loop();
+            }
+        });
+    }
+    if cfg!(feature = "timer-too-often") {
+        assert!(cpu::is_emulated(), "a run without KVM");
+        let limit = Limit::TooOften as u64;
+        report::expect(report::LIMIT, limit..limit + 1, 1);
+        // The timer itself does not get that far without KVM: with the shortest times that it can be set
+        // to, 5 seconds were not enough. So the instruction calls the handler.
+        run::on(&[last], "timer_too_often", 1_000_000, &|_| {
+            loop {
+                // SAFETY: the vector has a gate, and its handler ends an interrupt that is not there,
+                // which does nothing.
+                unsafe { asm!("int {}", const apic::TIMER) };
+            }
+        });
+    }
+    if cfg!(feature = "rates") {
+        assert!(cpu::is_emulated(), "a run without KVM");
+        let limit = Limit::Rates as u64;
+        report::expect(report::LIMIT, limit..limit + 1, 1);
+        apic::measure(1);
+    }
     if cfg!(feature = "all-wait") {
         report::expect(report::ALL_WAIT, 2..3, 1);
         with_tasks("all_wait", &|task| {
@@ -158,6 +193,13 @@ fn on_purpose(info: &BootInfo) {
                 tasks::wake::<OneQueue>(8 - task);
             }
         });
+    }
+}
+
+/// A handler with a mistake: the time it sets has always passed.
+extern "C" fn set_too_late(rip: u64) {
+    if let Some((now, _)) = apic::timer_came(rip) {
+        apic::set_timer(now);
     }
 }
 
