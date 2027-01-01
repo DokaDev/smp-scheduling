@@ -67,6 +67,11 @@ struct Simulation<W: Way, const CPUS: usize, const TASKS: usize> {
     now: Time,
     /// From the time at which a task wanted to run again until it did.
     waits: Vec<Time>,
+    messages: usize,
+    /// Since when a CPU has halted while a task is ready that it could run, and the longest time that this
+    /// was so for one CPU.
+    idle: [Option<Time>; CPUS],
+    idle_most: Time,
 }
 
 type At<'a, W, const CPUS: usize, const TASKS: usize> =
@@ -88,6 +93,9 @@ impl<W: Way, const CPUS: usize, const TASKS: usize> Simulation<W, CPUS, TASKS> {
             random: Random::new(seed),
             now: 0,
             waits: Vec::new(),
+            messages: 0,
+            idle: [None; CPUS],
+            idle_most: 0,
         };
         for (task, kind) in kinds.iter().enumerate() {
             let mut job = Job {
@@ -137,6 +145,7 @@ impl<W: Way, const CPUS: usize, const TASKS: usize> Simulation<W, CPUS, TASKS> {
             self.rules.cpus[other].noted = false;
             self.rules.cpus[other].called = true;
             self.cores[other].called.get_or_insert(self.now);
+            self.messages += 1;
         }
         assert!(
             self.rules.nobody_is_forgotten().is_ok(),
@@ -207,13 +216,29 @@ impl<W: Way, const CPUS: usize, const TASKS: usize> Simulation<W, CPUS, TASKS> {
             .min()
             .filter(|(time, _)| *time <= end)
         {
-            self.now = self.now.max(time);
+            self.goes_on_to(self.now.max(time));
             self.event(cpu);
         }
-        self.now = end;
+        self.goes_on_to(end);
         for cpu in 0..CPUS {
             self.account(cpu);
         }
+    }
+
+    fn goes_on_to(&mut self, time: Time) {
+        for (cpu, since) in self.idle.iter_mut().enumerate() {
+            let halted = self.rules.cpus[cpu].state == State::Halted;
+            if time == self.now {
+                continue;
+            }
+            if halted && self.rules.something_for(cpu) {
+                let since = *since.get_or_insert(self.now);
+                self.idle_most = self.idle_most.max(time - since);
+            } else {
+                *since = None;
+            }
+        }
+        self.now = time;
     }
 
     fn account(&mut self, cpu: usize) {
@@ -357,6 +382,8 @@ struct Uneven {
     worst: f64,
     moves: f64,
     again: f64,
+    /// The longest time of all sets in which a CPU had halted and a task was ready that it could run.
+    idle: Time,
 }
 
 fn uneven<W: Way, const CPUS: usize>() -> Uneven {
@@ -367,6 +394,7 @@ fn uneven<W: Way, const CPUS: usize>() -> Uneven {
         worst: 0.0,
         moves: 0.0,
         again: 0.0,
+        idle: 0,
     };
     for seed in 1..=SEEDS {
         let mut random = Random::new(seed);
@@ -400,12 +428,15 @@ fn uneven<W: Way, const CPUS: usize>() -> Uneven {
         sum.worst = sum.worst.max(ratio);
         sum.moves += all.rules.moves as f64 / SEEDS as f64;
         sum.again += all.rules.moves_again as f64 / SEEDS as f64;
+        sum.idle = sum.idle.max(all.idle_most);
     }
     sum
 }
 
 /// 8 CPUs, tasks that never sleep and 16 that work 1/20 of a turn and sleep for a whole one. How long
-/// those wait from the end of their sleep until they run, in turns, and how much the others get.
+/// those wait from the end of their sleep until they run, in turns, and how much the others get. And the
+/// longest time in which a CPU had halted and a task was ready that it could run, and messages for 100
+/// wakeups.
 fn sleepers<W: Way>(steady: usize) -> String {
     const CPUS: usize = 8;
     let naps = Kind::Naps {
@@ -427,12 +458,14 @@ fn sleepers<W: Way>(steady: usize) -> String {
         .iter()
         .map(|job| job.got as f64 / (turns * TURN) as f64);
     format!(
-        "{mean:.2} | {:.2} | {:.2} | {:.2} to {:.2} | {:.0}",
+        "{mean:.2} | {:.2} | {:.2} | {:.2} to {:.2} | {:.0} | {:.2} | {:.0}",
         of_100(99),
         of_100(100),
         got.clone().fold(f64::MAX, f64::min),
         got.fold(0.0, f64::max),
-        all.moves() as f64 * 100.0 / turns as f64
+        all.moves() as f64 * 100.0 / turns as f64,
+        all.idle_most as f64 / turn,
+        all.messages as f64 * 100.0 / waits.len() as f64
     )
 }
 
@@ -500,15 +533,24 @@ fn main() -> ExitCode {
     println!(
         "ended, 1 = no order can be faster: all work shared equally, or the longest task. The worst set;"
     );
-    println!("moves from queue to queue; moves of a task that had not run since the last one\n");
-    println!("| Way | 2 CPUs | worst | moves | again | 8 CPUs | worst | moves | again |");
-    println!("|---|---|---|---|---|---|---|---|---|");
+    println!(
+        "moves from queue to queue; moves of a task that had not run since the last one; idle: the most"
+    );
+    println!("turns in which a CPU had halted and a task was ready that it could run\n");
+    println!(
+        "| Way | 2 CPUs | worst | moves | again | idle | 8 CPUs | worst | moves | again | idle |"
+    );
+    println!("|---|---|---|---|---|---|---|---|---|---|---|");
     macro_rules! uneven {
         ($($name:literal $way:ty),* $(,)?) => {
             $(
                 let (two, eight) = (uneven::<$way, 2>(), uneven::<$way, 8>());
                 let of = |all: &Uneven| {
-                    format!("{:.2} | {:.2} | {:.0} | {:.1}", all.time, all.worst, all.moves, all.again)
+                    let idle = all.idle as f64 / TURN as f64;
+                    format!(
+                        "{:.2} | {:.2} | {:.0} | {:.1} | {idle:.2}",
+                        all.time, all.worst, all.moves, all.again
+                    )
                 };
                 println!("| {} | {} | {} |", $name, of(&two), of(&eight));
             )*
@@ -532,10 +574,11 @@ fn main() -> ExitCode {
             "\n8 CPUs, {steady} tasks that never sleep, 16 that work 1/20 of a turn and sleep one turn."
         );
         println!(
-            "Turns from the end of the sleep until it runs; CPUs that the others got; moves in 100 turns\n"
+            "Turns from the end of the sleep until it runs; CPUs that the others got; moves in 100 turns;"
         );
-        println!("| Way | mean | 99 of 100 | longest | the others | moves |");
-        println!("|---|---|---|---|---|---|");
+        println!("idle as above; messages for 100 wakeups\n");
+        println!("| Way | mean | 99 of 100 | longest | the others | moves | idle | messages |");
+        println!("|---|---|---|---|---|---|---|---|");
         macro_rules! sleepers {
             ($($name:literal $way:ty),* $(,)?) => {
                 $(println!("| {} | {} |", $name, sleepers::<$way>(steady));)*

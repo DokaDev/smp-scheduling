@@ -45,7 +45,9 @@ pub enum From {
 /// Each CPU compares its queue with the longest one from time to time.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Evens {
-    /// So many turns lie between.
+    /// So many turns lie between. Two tasks that share a CPU take turns, and the one that waits is moved.
+    /// After an even number of turns that is the one that came last, each time, and the other one shares
+    /// for ever. After an odd number it is the other one.
     pub every: usize,
     /// It takes half of the difference, rounded down but at least one, if the difference is at least so
     /// much. With 1 a task that is too many goes round, with 2 it stays where it is. What a CPU runs
