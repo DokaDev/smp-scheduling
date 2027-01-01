@@ -5,7 +5,9 @@
 WAYS = stacks queues
 # Each ends in a report of the kernel that is made for it.
 REPORTS = page-fault overflow reports too-long task-overflow task-too-long all-wait
-RUNS = wake $(WAYS) $(REPORTS)
+# The same, for a mistake put in on purpose. Without KVM only.
+REPORTS_EMULATED = timer-too-late timer-too-often rates
+RUNS = wake $(WAYS) $(REPORTS) $(REPORTS_EMULATED)
 
 # Everything except the boot. The two parts do not depend on each other: make -j2 check.
 check: check-library check-kernel
@@ -34,6 +36,7 @@ boot: boot-emulated
 
 boot-emulated:
 	for run in "" $(WAYS); do for cpus in 1 2 3 4 8; do tools/boot.sh tcg $$cpus $$run || exit 1; done; done
+	for run in $(REPORTS) $(REPORTS_EMULATED); do tools/boot.sh tcg 8 $$run || exit 1; done
 
 boot-kvm:
 	for run in "" $(WAYS); do for cpus in 1 2 3 4 8; do tools/boot.sh kvm $$cpus $$run || exit 1; done; done
