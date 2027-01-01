@@ -28,3 +28,8 @@ harness = false
 name = "costs"
 path = "tests/costs.rs"
 harness = false
+
+[[test]]
+name = "rules"
+path = "tests/rules/main.rs"
+harness = false

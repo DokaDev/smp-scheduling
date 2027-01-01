@@ -1,0 +1,598 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+//! Long random sequences of calls, one after the other, to the library and to a slow second version that
+//! was written from the rules. After each call both have to say the same.
+//!
+//! What lies between two steps of two CPUs at the same time is not seen here, that is what the explorer
+//! is for. Here there are more CPUs, more tasks, and all ways.
+//!
+//! `<way> <seed>` runs one sequence and prints it.
+
+mod model;
+
+use std::array;
+use std::env;
+use std::fmt::Debug;
+use std::mem;
+use std::panic::{self, AssertUnwindSafe};
+use std::process::ExitCode;
+use std::time::Instant;
+
+use model::{Place, Rules, State, Thing};
+use smp_locks::memory::Real;
+use smp_locks::ticket::Ticket;
+use smp_scheduling::sleeping::{Count, SleepingLock};
+use smp_scheduling::way::{
+    Both, EVENS, EveningOut, Evens, Fixed, From, Halted, LockHeld, Many, OneQueue, PassedOver,
+    Queues, Saved, TAKES, Takes, Taking, WaitedFor, Way, Which, Woken,
+};
+use smp_scheduling::{Calls, Here, Next, Scheduler, Time, Why};
+
+type L = Ticket<Real>;
+
+struct Random(u64);
+
+impl Random {
+    /// Xorshift, with a product at the end.
+    fn next(&mut self) -> u64 {
+        self.0 ^= self.0 >> 12;
+        self.0 ^= self.0 << 25;
+        self.0 ^= self.0 >> 27;
+        self.0.wrapping_mul(0x2545_f491_4f6c_dd1d)
+    }
+
+    fn below(&mut self, end: usize) -> usize {
+        ((self.next() >> 32) as usize * end) >> 32
+    }
+
+    fn one_in(&mut self, many: usize) -> bool {
+        self.below(many) == 0
+    }
+}
+
+/// What a task has asked for and not got. It asks again when it runs again.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Wants {
+    Free,
+    Handed,
+    One,
+    End(usize),
+}
+
+struct Compared<W: Way, const CPUS: usize, const TASKS: usize> {
+    library: Box<Scheduler<Real, L, W, CPUS, TASKS>>,
+    free: Box<SleepingLock<Real, L, CPUS, false>>,
+    handed: Box<SleepingLock<Real, L, CPUS, true>>,
+    count: Box<Count<Real, L, CPUS>>,
+    rules: Rules,
+    free_by_rules: Thing,
+    handed_by_rules: Thing,
+    count_by_rules: Thing,
+    wants: [Option<Wants>; TASKS],
+    random: Random,
+    now: Time,
+    prints: bool,
+    moves: usize,
+    /// For each CPU how often the others had halted when it asked what is next.
+    halts: [[usize; CPUS]; CPUS],
+}
+
+impl<W: Way, const CPUS: usize, const TASKS: usize> Compared<W, CPUS, TASKS> {
+    fn new(seed: u64, prints: bool) -> Self {
+        let mut random = Random(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1);
+        for _ in 0..4 {
+            random.next();
+        }
+        let turn = random.below(6);
+        let library: Box<Scheduler<Real, L, W, CPUS, TASKS>> = Box::new(Scheduler::NEW);
+        library.set_turn(turn);
+        Self {
+            library,
+            free: Box::new(SleepingLock::NEW),
+            handed: Box::new(SleepingLock::NEW),
+            count: Box::new(Count::NEW),
+            rules: Rules::new::<W>(CPUS, TASKS, turn),
+            free_by_rules: Thing::default(),
+            handed_by_rules: Thing::default(),
+            count_by_rules: Thing::default(),
+            wants: [None; TASKS],
+            random,
+            now: 0,
+            prints,
+            moves: 0,
+            halts: [[0; CPUS]; CPUS],
+        }
+    }
+
+    fn same<T: PartialEq + Debug>(&self, cpu: usize, what: &str, library: T, rules: T) -> T {
+        if self.prints {
+            println!("{} CPU {cpu}: {what}: {library:?}", self.now);
+        }
+        assert_eq!(
+            library, rules,
+            "CPU {cpu}: {what}, the library and the rules"
+        );
+        library
+    }
+
+    /// `ready` tasks have become ready on this CPU, and the library says that these have to be called.
+    fn call(&mut self, cpu: usize, what: &str, calls: Calls, ready: usize) {
+        let called: Vec<usize> = calls.collect();
+        if self.prints {
+            println!(
+                "{} CPU {cpu}: {what}: {ready} ready, calls {called:?}",
+                self.now
+            );
+        }
+        assert!(
+            called.len() <= ready,
+            "{what}: {ready} ready, calls {called:?}"
+        );
+        let mut chosen = mem::take(&mut self.rules.chosen);
+        for other in called {
+            assert_ne!(other, cpu, "{what}: a CPU calls itself");
+            if let Some(place) = chosen.iter().position(|one| *one == other) {
+                chosen.remove(place);
+                continue;
+            }
+            let of = &mut self.rules.cpus[other];
+            assert!(of.noted, "{what}: CPU {other} has not halted");
+            of.noted = false;
+            of.called = true;
+        }
+        assert!(
+            chosen.is_empty(),
+            "{what}: CPU {chosen:?} has got a task and is not called"
+        );
+    }
+
+    fn step(&mut self) {
+        self.now += [0, 0, 0, 1, 1, 2, 7][self.random.below(7)];
+        let cpu = self.random.below(CPUS);
+        // SAFETY: one thread does everything, one call after the other, and the scheduler lies in a box.
+        let library: *const Scheduler<Real, L, W, CPUS, TASKS> = &*self.library;
+        // SAFETY: as above, it lives as long as `self`.
+        let here = unsafe { (*library).here(cpu) };
+        if self.rules.cpus[cpu].switched {
+            self.leave(&here, cpu);
+        } else {
+            match self.rules.cpus[cpu].state {
+                State::Runs => self.run(&here, cpu),
+                State::Looks => self.look(&here, cpu),
+                State::Halted => self.interrupt(&here, cpu),
+            }
+        }
+        self.same(cpu, "running", here.running(), self.rules.running(cpu));
+        if !self.rules.cpus[cpu].switched {
+            self.same(cpu, "due", here.due(), self.rules.due(cpu));
+        }
+        if let Err(text) = self.rules.nobody_is_forgotten() {
+            panic!("{text}");
+        }
+    }
+
+    fn change(&mut self, here: &Here<'_, Real, L, W, CPUS, TASKS>, cpu: usize, why: Why) {
+        self.moves += 1;
+        self.halts[cpu] = array::from_fn(|cpu| self.rules.cpus[cpu].halts);
+        let next = here.next(why, self.now);
+        let rules = self.rules.next(cpu, why, self.now);
+        let next = self.same(cpu, &format!("next, {why:?}"), next, rules);
+        // The other forms let nobody else in before that.
+        if next != Next::Same && !matches!(W::SAVED, Saved::PutBackByLeft) {
+            self.leave(here, cpu);
+        }
+    }
+
+    fn leave(&mut self, here: &Here<'_, Real, L, W, CPUS, TASKS>, cpu: usize) {
+        let calls = here.left();
+        let moved = mem::take(&mut self.rules.cpus[cpu].moved);
+        if moved > 0 {
+            // Whom to call was settled in `next`. If that one has halted once more since, it has looked
+            // before, and its new note is for others.
+            for other in calls {
+                let of = &mut self.rules.cpus[other];
+                of.called |= of.state == State::Halted;
+                of.noted &= of.halts > self.halts[cpu][other];
+            }
+            self.rules.left(cpu);
+            return;
+        }
+        let ready = self.rules.left(cpu);
+        self.call(cpu, "left", calls, ready);
+    }
+
+    fn look(&mut self, here: &Here<'_, Real, L, W, CPUS, TASKS>, cpu: usize) {
+        if self.random.one_in(2) {
+            return self.change(here, cpu, Why::Idle);
+        }
+        let halts = self.rules.nothing_for(cpu);
+        if self.same(cpu, "about to halt", here.about_to_halt(), halts) {
+            self.rules.cpus[cpu].state = State::Halted;
+            self.rules.cpus[cpu].noted = true;
+            self.rules.cpus[cpu].halts += 1;
+            if W::QUEUES == Queues::One {
+                self.same(
+                    cpu,
+                    "only waits",
+                    here.only_waits(CPUS),
+                    self.rules.only_waits(),
+                );
+            }
+        }
+    }
+
+    /// Ends the halt, and then the CPU looks.
+    fn interrupt(&mut self, here: &Here<'_, Real, L, W, CPUS, TASKS>, cpu: usize) {
+        if self.random.one_in(2) && !self.rules.cpus[cpu].called {
+            return;
+        }
+        match self.random.below(4) {
+            0 => self.wake_any(here, cpu),
+            1 => self.timer(here, cpu),
+            _ => {}
+        }
+        self.rules.cpus[cpu].state = State::Looks;
+        self.rules.cpus[cpu].called = false;
+        self.change(here, cpu, Why::Idle);
+    }
+
+    fn timer(&mut self, here: &Here<'_, Real, L, W, CPUS, TASKS>, cpu: usize) {
+        let timer = here.timer(self.now);
+        let (ready, over) = self.rules.timer(cpu, self.now);
+        self.call(cpu, "timer", timer.calls, ready);
+        self.same(cpu, "over", timer.over, over);
+    }
+
+    /// At any time, also if it waits for something else. Only who sleeps until a time is not woken.
+    fn wake_any(&mut self, here: &Here<'_, Real, L, W, CPUS, TASKS>, cpu: usize) {
+        let task = self.random.below(TASKS);
+        let there = !matches!(
+            self.rules.tasks[task].place,
+            Place::Nowhere | Place::Claimed | Place::Left(_, Why::Ends)
+        );
+        if there && !self.rules.is_timed(task) {
+            let ready = self.rules.wake(cpu, task);
+            self.call(cpu, &format!("wakes {task}"), here.wake(task), ready);
+        }
+    }
+
+    fn ask(
+        &mut self,
+        here: &Here<'_, Real, L, W, CPUS, TASKS>,
+        cpu: usize,
+        task: usize,
+        wants: Wants,
+    ) {
+        let (library, rules) = match wants {
+            Wants::Free => {
+                let thing = &mut self.free_by_rules;
+                let gets = thing.holder.is_none();
+                if gets {
+                    thing.holder = Some(task);
+                }
+                (
+                    self.free.take(here),
+                    Rules::has_it_or_waits(thing, task, gets),
+                )
+            }
+            Wants::Handed => {
+                let thing = &mut self.handed_by_rules;
+                let gets = thing.holder.is_none() || thing.holder == Some(task);
+                if gets {
+                    thing.holder = Some(task);
+                }
+                (
+                    self.handed.take(here),
+                    Rules::has_it_or_waits(thing, task, gets),
+                )
+            }
+            Wants::One => {
+                let thing = &mut self.count_by_rules;
+                let gets = thing.there > 0;
+                thing.there -= usize::from(gets);
+                (
+                    self.count.take(here),
+                    Rules::has_it_or_waits(thing, task, gets),
+                )
+            }
+            Wants::End(other) => {
+                let of = &mut self.rules.tasks[other];
+                // After the end the number is the caller's.
+                let gets = of.place == Place::Nowhere
+                    || of.awaited != Some(task) && self.wants[task].is_some();
+                if gets {
+                    of.place = Place::Claimed;
+                } else {
+                    of.awaited = Some(task);
+                }
+                (here.claim_at_the_end(other), gets)
+            }
+        };
+        let has_it = self.same(cpu, &format!("task {task} asks, {wants:?}"), library, rules);
+        self.wants[task] = (!has_it).then_some(wants);
+        if !has_it {
+            self.change(here, cpu, Why::Sleeps);
+        } else if let Wants::End(other) = wants {
+            if self.random.one_in(2) {
+                self.start(here, cpu, other);
+            } else {
+                here.give_back(other);
+                self.rules.tasks[other].place = Place::Nowhere;
+            }
+        }
+    }
+
+    fn start(&mut self, here: &Here<'_, Real, L, W, CPUS, TASKS>, cpu: usize, task: usize) {
+        let on = self.random.below(CPUS);
+        self.rules.start(task, on);
+        let calls = here.start(task, on);
+        if calls.is_empty() && self.rules.calls_itself(cpu, on) {
+            self.rules.cpus[cpu].noted = false;
+        }
+        self.call(cpu, &format!("starts {task} on {on}"), calls, 1);
+    }
+
+    fn give_back(&mut self, here: &Here<'_, Real, L, W, CPUS, TASKS>, cpu: usize, task: usize) {
+        if self.free_by_rules.holder == Some(task) {
+            let thing = &mut self.free_by_rules;
+            thing.holder = None;
+            let first = (!thing.waits.is_empty()).then(|| thing.waits.remove(0));
+            let ready = first.map_or(0, |first| self.rules.wake(cpu, first));
+            self.call(cpu, "gives back, free", self.free.give_back(here), ready);
+        }
+        if self.handed_by_rules.holder == Some(task) {
+            let thing = &mut self.handed_by_rules;
+            let first = (!thing.waits.is_empty()).then(|| thing.waits.remove(0));
+            thing.holder = first;
+            let ready = first.map_or(0, |first| self.rules.wake(cpu, first));
+            self.call(
+                cpu,
+                "gives back, handed over",
+                self.handed.give_back(here),
+                ready,
+            );
+        }
+    }
+
+    fn run(&mut self, here: &Here<'_, Real, L, W, CPUS, TASKS>, cpu: usize) {
+        let task = self.rules.running(cpu).expect("one runs");
+        if let Some(wants) = self.wants[task] {
+            return self.ask(here, cpu, task, wants);
+        }
+        let holds = |thing: &Thing| thing.holder == Some(task);
+        let has_one = holds(&self.free_by_rules) || holds(&self.handed_by_rules);
+        match self.random.below(16) {
+            0..3 => self.change(here, cpu, Why::GivesUp),
+            3 => self.change(here, cpu, Why::Sleeps),
+            4 => {
+                let until = self.now + self.random.below(12);
+                // A wakeup that has come before ends this at once.
+                self.change(here, cpu, Why::SleepsUntil(until));
+            }
+            5 => {
+                self.give_back(here, cpu, task);
+                self.change(here, cpu, Why::Ends);
+            }
+            6..8 => self.wake_any(here, cpu),
+            8 | 9 => {
+                let other = self.random.below(TASKS);
+                let free = self.rules.tasks[other].place == Place::Nowhere;
+                if self.same(cpu, &format!("claims {other}"), here.claim(other), free) {
+                    self.start(here, cpu, other);
+                }
+            }
+            10 => self.timer(here, cpu),
+            11 if !has_one => self.ask(here, cpu, task, Wants::Free),
+            12 if !has_one => self.ask(here, cpu, task, Wants::Handed),
+            13 if !has_one => self.ask(here, cpu, task, Wants::One),
+            14 => {
+                let thing = &mut self.count_by_rules;
+                thing.there += 1;
+                let first = (!thing.waits.is_empty()).then(|| thing.waits.remove(0));
+                let ready = first.map_or(0, |first| self.rules.wake(cpu, first));
+                self.call(cpu, "gives one", self.count.give(here), ready);
+            }
+            15 if !has_one => {
+                let other = self.random.below(TASKS);
+                // Two that wait for the same end, and one that waits for itself, are not allowed.
+                if other != task
+                    && self.rules.tasks[other].awaited.is_none()
+                    && self.rules.tasks[other].place != Place::Claimed
+                {
+                    self.ask(here, cpu, task, Wants::End(other));
+                }
+            }
+            _ => self.give_back(here, cpu, task),
+        }
+    }
+
+    /// Some begin, and some begin again whenever all have ended.
+    fn all(&mut self, steps: usize) {
+        for step in 0..steps {
+            let nobody = (self.rules.tasks.iter()).all(|task| task.place == Place::Nowhere);
+            if nobody || step == 0 || self.stands_still() {
+                self.start_from_outside();
+            }
+            self.step();
+        }
+    }
+
+    /// All that are there sleep. Something from outside has to come.
+    fn stands_still(&self) -> bool {
+        (self.rules.tasks.iter()).all(|task| matches!(task.place, Place::Nowhere | Place::Sleeps))
+    }
+
+    fn start_from_outside(&mut self) {
+        let library: *const Scheduler<Real, L, W, CPUS, TASKS> = &*self.library;
+        let cpu = self.random.below(CPUS);
+        // SAFETY: as in `step`.
+        let here = unsafe { (*library).here(cpu) };
+        if self.rules.cpus[cpu].switched {
+            return;
+        }
+        for task in 0..TASKS {
+            if self.random.one_in(2) && self.rules.tasks[task].place == Place::Nowhere {
+                assert!(here.claim(task), "number {task} is free");
+                self.start(&here, cpu, task);
+            } else if self.rules.tasks[task].place == Place::Sleeps && !self.rules.is_timed(task) {
+                let ready = self.rules.wake(cpu, task);
+                self.call(cpu, &format!("wakes {task}"), here.wake(task), ready);
+            }
+        }
+        // An interrupt: a CPU that had halted looks now.
+        if self.rules.cpus[cpu].state == State::Halted {
+            self.rules.cpus[cpu].state = State::Looks;
+            self.rules.cpus[cpu].called = false;
+            self.change(&here, cpu, Why::Idle);
+        }
+    }
+}
+
+const STEPS: usize = 4000;
+
+/// Returns how many times a CPU has asked what is next.
+fn run<W: Way, const CPUS: usize, const TASKS: usize>(
+    seed: u64,
+    prints: bool,
+) -> Result<usize, String> {
+    panic::catch_unwind(AssertUnwindSafe(|| {
+        let mut both = Compared::<W, CPUS, TASKS>::new(seed, prints);
+        both.all(STEPS);
+        both.moves
+    }))
+    .map_err(|what| {
+        let text = what.downcast_ref::<String>().cloned();
+        text.or_else(|| what.downcast_ref::<&str>().map(|text| (*text).into()))
+            .unwrap_or_default()
+    })
+}
+
+struct Sizes {
+    name: String,
+    run: fn(u64, bool) -> Result<usize, String>,
+}
+
+fn sizes<W: Way>(name: &str) -> Vec<Sizes> {
+    let of = |size: &str, run| Sizes {
+        name: format!("{name}-{size}"),
+        run,
+    };
+    vec![
+        of("1-4", run::<W, 1, 4>),
+        of("2-3", run::<W, 2, 3>),
+        of("3-10", run::<W, 3, 10>),
+        of("8-6", run::<W, 8, 6>),
+        of("8-24", run::<W, 8, 24>),
+    ]
+}
+
+macro_rules! ways {
+    ($($name:ident { $($constant:ident: $type:ty = $value:expr,)* })*) => {
+        $(
+            struct $name;
+
+            impl Way for $name {
+                const QUEUES: Queues = Queues::Each;
+                $(const $constant: $type = $value;)*
+            }
+        )*
+    };
+}
+
+ways! {
+    TakingHalf {
+        TAKES: Option<Takes> = Some(Takes { many: Many::Half, ..TAKES }),
+    }
+    TakingNewest {
+        TAKES: Option<Takes> = Some(Takes { which: Which::Newest, from: From::Next, ..TAKES }),
+    }
+    TakingHalfOfNewest {
+        TAKES: Option<Takes> = Some(Takes { many: Many::Half, which: Which::Newest, from: From::Next }),
+    }
+    TakingOneWord {
+        TAKES: Option<Takes> = Some(TAKES),
+        HALTED: Halted = Halted::OneWord,
+    }
+    TakingWhereWoken {
+        TAKES: Option<Takes> = Some(TAKES),
+        WOKEN: Woken = Woken::WhereItIsWoken,
+    }
+    TakingToHalted {
+        TAKES: Option<Takes> = Some(TAKES),
+        WOKEN: Woken = Woken::ToHalted,
+    }
+    EveningOutToHalted {
+        EVENS: Option<Evens> = Some(Evens { every: 1, from: 2 }),
+        WOKEN: Woken = Woken::ToHalted,
+    }
+    BothHalf {
+        TAKES: Option<Takes> = Some(Takes { many: Many::Half, ..TAKES }),
+        EVENS: Option<Evens> = Some(EVENS),
+    }
+}
+
+fn all() -> Vec<Sizes> {
+    [
+        sizes::<OneQueue>("one-queue"),
+        sizes::<PassedOver>("passed-over"),
+        sizes::<WaitedFor>("waited-for"),
+        sizes::<LockHeld>("lock-held"),
+        sizes::<Fixed>("fixed"),
+        sizes::<Taking>("taking"),
+        sizes::<TakingHalf>("taking-half"),
+        sizes::<TakingNewest>("taking-newest"),
+        sizes::<TakingHalfOfNewest>("taking-half-of-newest"),
+        sizes::<TakingOneWord>("taking-one-word"),
+        sizes::<TakingWhereWoken>("taking-where-woken"),
+        sizes::<TakingToHalted>("taking-to-halted"),
+        sizes::<EveningOut>("evening-out"),
+        sizes::<EveningOutToHalted>("evening-out-to-halted"),
+        sizes::<Both>("both"),
+        sizes::<BothHalf>("both-half"),
+    ]
+    .into_iter()
+    .flatten()
+    .collect()
+}
+
+fn main() -> ExitCode {
+    let args: Vec<String> = env::args().skip(1).collect();
+    if let [name, seed] = &args[..] {
+        let all = all();
+        let one = all.iter().find(|one| one.name == *name);
+        let (Some(one), Ok(seed)) = (one, seed.parse()) else {
+            println!("<way>-<CPUs>-<tasks> <seed>");
+            return ExitCode::FAILURE;
+        };
+        println!("{:?}", (one.run)(seed, true));
+        return ExitCode::SUCCESS;
+    }
+    let seeds = args
+        .first()
+        .and_then(|seeds| seeds.parse().ok())
+        .unwrap_or(100);
+    panic::set_hook(Box::new(|_| {}));
+    let start = Instant::now();
+    let (mut moves, mut bad) = (0, 0);
+    let all = all();
+    for one in &all {
+        let mut of_this = 0;
+        for seed in 1..=seeds {
+            match (one.run)(seed, false) {
+                Ok(count) => of_this += count,
+                Err(text) => {
+                    println!("{} {seed}: {text}", one.name);
+                    bad += 1;
+                    break;
+                }
+            }
+        }
+        moves += of_this;
+    }
+    println!(
+        "{} of {} the same as the rules, {seeds} sequences of {STEPS} steps each, {moves} times `next`, {:.1?}",
+        all.len() - bad,
+        all.len(),
+        start.elapsed()
+    );
+    ExitCode::from(u8::from(bad > 0))
+}
