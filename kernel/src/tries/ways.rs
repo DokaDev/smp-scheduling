@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 //! The other ways to share the tasks, and to keep two CPUs off one stack. All of them make the same tries.
-//! All are `Watched`.
+//! They are `Watched`, and what stops a CPU there could hide a mistake. So each makes `mixed` without that too.
 
 use core::sync::atomic::{
-    AtomicU64, AtomicUsize,
+    AtomicBool, AtomicU64, AtomicUsize,
     Ordering::{Acquire, Relaxed, Release},
 };
 
@@ -12,8 +12,8 @@ use smp_scheduling::way::{
 };
 
 use super::meeting::{Edge, Meeting};
-use super::{LIMIT_US, Tries, interrupts, moves_fit, registers, wakeups};
-use crate::tasks::{self, Begin, NO_END, Sharing, TASKS, TakingHalf, ToHalted, Watched};
+use super::{LIMIT_US, Tries, interrupts, moves_fit, registers, turn_if_needed, wakeups};
+use crate::tasks::{self, Begin, Sharing, TASKS, TakingHalf, ToHalted, Watched};
 use crate::{apic, cpu, wake};
 
 /// The ways to keep two CPUs off one stack, with one queue.
@@ -23,6 +23,9 @@ pub fn with_one_queue(tries: &mut Tries) {
     old_ones::<Watched<PassedOver>>(tries);
     old_ones::<Watched<WaitedFor>>(tries);
     old_ones::<Watched<LockHeld>>(tries);
+    unwatched::<PassedOver>(tries);
+    unwatched::<WaitedFor>(tries);
+    unwatched::<LockHeld>(tries);
 }
 
 /// The ways with a queue for each CPU.
@@ -33,6 +36,12 @@ pub fn with_own_queues(tries: &mut Tries) {
     old_ones::<Watched<ToHalted>>(tries);
     old_ones::<Watched<EveningOut>>(tries);
     old_ones::<Watched<Both>>(tries);
+    unwatched::<Fixed>(tries);
+    unwatched::<Taking>(tries);
+    unwatched::<TakingHalf>(tries);
+    unwatched::<ToHalted>(tries);
+    unwatched::<EveningOut>(tries);
+    unwatched::<Both>(tries);
 }
 
 fn counts() -> impl Iterator<Item = usize> {
@@ -79,6 +88,18 @@ fn new_ones<W: Sharing>(tries: &mut Tries) {
     }
 }
 
+/// Here nothing stops a CPU that goes to a stack which another one has not left. So only if no try before
+/// has gone wrong: it would damage the stacks.
+fn unwatched<W: Sharing>(tries: &mut Tries) {
+    if tries.made != tries.as_expected {
+        return;
+    }
+    for cpus in counts() {
+        mixed::<W>(tries, cpus, cpus + 1);
+        mixed::<W>(tries, cpus, TASKS);
+    }
+}
+
 /// Every task loses the CPU by giving up, by the timer and by sleeping. Half of them sleep until a time,
 /// the others wake each other in pairs.
 fn mixed<W: Sharing>(tries: &mut Tries, cpus: usize, tasks: usize) {
@@ -105,20 +126,18 @@ fn mixed<W: Sharing>(tries: &mut Tries, cpus: usize, tasks: usize) {
     });
     let wrong = wrong.into_inner();
     print!(
-        "MIXED way={} cpus={cpus} tasks={tasks} ended={} turns={} moves={} cuts={} halts={} messages={} \
-         stack_in_use={} wrong={wrong}",
+        "MIXED way={} watched={} cpus={cpus} tasks={tasks} ended={} turns={} moves={} cuts={} halts={} \
+         messages={} wrong={wrong}",
         W::NAME,
+        W::IS_WATCHED,
         ran.ended,
         ran.turns,
         ran.moves,
         ran.cuts,
         ran.halts,
         apic::sent_count() - before,
-        ran.met,
     );
-    tries.ends(
-        ran.ended == tasks && moves_fit::<W>(&ran, cpus, tasks) && ran.met == 0 && wrong == 0,
-    );
+    tries.ends(ran.ended == tasks && moves_fit::<W>(&ran, cpus, tasks) && wrong == 0);
 }
 
 /// A task waits for the end of another one and then starts a new one with its number, on the same stack.
@@ -130,7 +149,8 @@ fn ends<W: Sharing>(tries: &mut Tries, cpus: usize, sleeps: bool) {
 
     let meeting = Meeting::new();
     let [done, wrong, came_before] = [const { AtomicU64::new(0) }; 3];
-    let ran = tasks::on::<W>(cpus, 2, "ends", LIMIT_US, NO_END, &|task| {
+    let turn_us = turn_if_needed::<W>();
+    let ran = tasks::on::<W>(cpus, 2, "ends", LIMIT_US, turn_us, &|task| {
         if task == SECOND {
             let round = done.load(Acquire) + 1;
             if !sleeps {
@@ -163,15 +183,15 @@ fn ends<W: Sharing>(tries: &mut Tries, cpus: usize, sleeps: bool) {
     });
     let [came_before, wrong] = [came_before, wrong].map(AtomicU64::into_inner);
     print!(
-        "ENDS way={} sleeps={sleeps} cpus={cpus} ended={} rounds={ROUNDS} came_before={came_before} \
-         stack_in_use={} wrong={wrong}",
+        "ENDS way={} sleeps={sleeps} cpus={cpus} ended={} moves={} rounds={ROUNDS} \
+         came_before={came_before} wrong={wrong}",
         W::NAME,
         ran.ended,
-        ran.met
+        ran.moves,
     );
     let both_sides = (ROUNDS / 10..ROUNDS - ROUNDS / 10).contains(&came_before);
     let meets = if sleeps { came_before > 0 } else { both_sides };
-    tries.ends(ran.ended == 2 && meets && ran.met == 0 && wrong == 0);
+    tries.ends(ran.ended == 2 && meets && wrong == 0);
 }
 
 /// One task, and all other CPUs have nothing to do.
@@ -266,15 +286,22 @@ fn shares<W: Sharing>(tries: &mut Tries, cpus: usize) {
     let tasks = cpus + 1;
     let begun = AtomicUsize::new(0);
     let end = AtomicU64::new(u64::MAX);
+    let is_over = AtomicBool::new(false);
     let halts = AtomicU64::new(0);
     let ran = tasks::on::<W>(cpus, tasks, "shares", LIMIT_US, TURN_US, &|_| {
         if begun.fetch_add(1, Relaxed) == 0 {
             end.store(cpu::now() + apic::from_us(TURN_US * TURNS), Relaxed);
         }
         loop {
-            // In this order: all end at the same time, and then CPUs do halt.
+            // In this order. CPUs do halt when tasks have ended, and the clock of this one may be behind.
+            // But each task has seen or written this word before it ends, so whoever sees such a halt sees
+            // that too.
             let so_far = tasks::halt_count();
+            if is_over.load(Acquire) {
+                return;
+            }
             if cpu::now() >= end.load(Relaxed) {
+                is_over.store(true, Release);
                 return;
             }
             halts.fetch_max(so_far, Relaxed);

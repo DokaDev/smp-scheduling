@@ -192,7 +192,11 @@ pub fn waker_goes_on<W: Sharing>(
     );
     // On both sides of the edge, otherwise nothing was tried.
     let both_sides = (rounds / 10..rounds - rounds / 10).contains(&needed);
-    tries.ends((lay > 0) == lies_expected && (both_sides || lay == ENOUGH));
+    tries.ends(if lies_expected {
+        lay >= ENOUGH
+    } else {
+        lay == 0 && both_sides
+    });
 }
 
 /// How a task waits for something that another one makes ready.
@@ -333,7 +337,11 @@ fn looks_and_notes(tries: &mut Tries, cpus: usize, pairs: usize, waits: Waits) {
     );
     // On both sides of the moment, otherwise nothing was tried.
     let both_sides = (rounds / 10..rounds - rounds / 10).contains(&waited);
-    let as_expected = (lost > 0) == loses && (both_sides || lost >= ENOUGH);
+    let as_expected = if loses {
+        lost >= ENOUGH
+    } else {
+        lost == 0 && both_sides
+    };
     tries.ends(ran.ended == 2 * pairs && as_expected);
 }
 
@@ -368,13 +376,12 @@ pub fn stack_in_use<W: Sharing>(tries: &mut Tries, cpus: usize, meets: bool) {
         });
         print!(
             "STACK_IN_USE how={how} way={} cpus={cpus} tasks={count} ended={} turns={} \
-             moves={} stack_in_use={}",
+             moves={}",
             W::NAME,
             ran.ended,
             ran.turns,
             ran.moves,
-            ran.met
         );
-        tries.ends(ran.ended == count && ran.moves > 0 && (ran.met > 0) == meets);
+        tries.ends_with(ran.ended == count && ran.moves > 0, meets);
     }
 }

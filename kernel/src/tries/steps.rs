@@ -5,6 +5,8 @@
 //!
 //! The flag belongs to the CPU, not to the task: a switch by a call does not exchange it. So the stretch
 //! goes on behind a switch, on the stack of whatever runs there, up to the halt.
+//!
+//! Turns have no end here, so no CPU compares the queues: `evening_out` is the same as `fixed`.
 
 use core::arch::{asm, naked_asm};
 use core::fmt::Arguments;
@@ -18,6 +20,7 @@ use smp_scheduling::way::{
     Saved, Taking, WaitedFor, Woken,
 };
 
+use super::meeting::ENOUGH;
 use super::wakeups::{List, Waits};
 use super::{LIMIT_US, Tries};
 use crate::exceptions::{self, set_handler};
@@ -263,6 +266,9 @@ fn loses_its_stack<W: Sharing>(tries: &mut Tries, goes_wrong: bool) {
     }
 }
 
+/// The last place for which the stretch was seen at its end, which is a halt or `trap_off`, with the flag
+/// still set. Otherwise the flag was lost on the way, and nobody was stopped at the places behind that.
+static AT_END: AtomicU64 = AtomicU64::new(0);
 /// Instructions of the stretch so far.
 static STEPS: AtomicU64 = AtomicU64::new(0);
 /// The number of the place where the CPU is to be stopped, from 1 on, and its address.
@@ -293,7 +299,7 @@ fn stop_everywhere<W: Sharing>(
     goes_wrong: bool,
     parts: &Parts,
 ) {
-    for counter in [&CHOSEN, &BEGIN, &DONE, &DONE_AT, &WRONG_AT] {
+    for counter in [&CHOSEN, &BEGIN, &DONE, &DONE_AT, &WRONG_AT, &AT_END] {
         counter.store(0, Relaxed);
     }
     OTHER_HALTS.store(parts.other_halts, Relaxed);
@@ -315,6 +321,7 @@ fn stop_everywhere<W: Sharing>(
     let [waits, behind, looked] = [const { AtomicU64::new(0) }; 3];
     let [places, done, wrong, wrong_later, first, last] = [const { AtomicU64::new(0) }; 6];
     let finished = AtomicBool::new(false);
+    let to_the_end = AtomicBool::new(false);
 
     let stepped = || {
         for place in 1.. {
@@ -349,6 +356,7 @@ fn stop_everywhere<W: Sharing>(
             wrong_later.fetch_add(u64::from(is_wrong && !was_done), Relaxed);
             if is_over {
                 places.store(place - 1, Relaxed);
+                to_the_end.store(AT_END.load(Acquire) == place, Relaxed);
                 finished.store(true, Release);
                 (parts.at_end)();
                 return;
@@ -385,17 +393,29 @@ fn stop_everywhere<W: Sharing>(
     let [places, done, wrong, wrong_later, first, last] =
         [places, done, wrong, wrong_later, first, last].map(AtomicU64::into_inner);
     print!(
-        "STEPS {name} places={places} done_meanwhile={done} wrong={wrong} not_done={} \
+        "STEPS {name} places={places} to_the_end={} done_meanwhile={done} wrong={wrong} not_done={} \
          wrong_later={wrong_later}",
+        to_the_end.load(Relaxed),
         places - done
     );
     if wrong > 0 {
         print!(" from={first:#x} to={last:#x}");
     }
-    // Without protection two CPUs meet on a stack at other times too.
-    let right = ran.ended == count && wrong + wrong_later == 0 && ran.met == 0;
-    let as_expected = if goes_wrong { wrong > 0 } else { right };
-    tries.ends(as_expected && (done > places / 2 || parts.other_waits));
+    let as_expected = if goes_wrong {
+        wrong >= ENOUGH
+    } else {
+        ran.ended == count && wrong + wrong_later == 0
+    };
+    let often_enough = if parts.other_waits {
+        done > 0
+    } else {
+        done > places / 2
+    };
+    let meets = W::SAVED == Saved::NotLookedAt;
+    tries.ends_with(
+        as_expected && to_the_end.into_inner() && often_enough,
+        meets,
+    );
 }
 
 pub fn trap_on() {
@@ -404,8 +424,14 @@ pub fn trap_on() {
 }
 
 pub fn trap_off() {
+    let flags: u64;
     // SAFETY: as above.
-    unsafe { asm!("pushfq", "and qword ptr [rsp], ~{}", "popfq", const TRAP) };
+    unsafe {
+        asm!("pushfq", "mov {}, [rsp]", "and qword ptr [rsp], ~{}", "popfq", out(reg) flags, const TRAP);
+    }
+    if flags & TRAP != 0 {
+        AT_END.store(CHOSEN.load(Relaxed), Release);
+    }
 }
 
 /// What the CPU pushes.
@@ -452,6 +478,7 @@ extern "C" fn step(frame: &mut Frame) {
     // that otherwise waits for the `hlt`.
     if next[0] == HLT || next == [STI, HLT] {
         frame.rflags &= !TRAP;
+        AT_END.store(CHOSEN.load(Relaxed), Release);
         BEGIN.store(CHOSEN.load(Relaxed), Release);
     }
 }

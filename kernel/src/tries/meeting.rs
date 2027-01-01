@@ -11,7 +11,8 @@ use crate::cpu;
 /// How long a task that answers may take, far longer than it does. After that whoever waits looks why: it
 /// was not woken, or the machine underneath has taken its CPU away. That was seen to last 170 ms.
 pub const NO_ANSWER_US: u64 = 50_000;
-/// After so many that were not woken a try has shown what it can.
+/// After so many that were not woken a try has shown what it can. And so many it needs if it has to go wrong:
+/// a CPU that the machine underneath takes away for longer than `NO_ANSWER_US` can look like one.
 pub const ENOUGH: u64 = 3;
 
 /// For two CPUs that have to meet at a moment that is shorter than the steps of the clock.

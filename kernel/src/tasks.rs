@@ -74,7 +74,8 @@ macro_rules! sharing {
 
 /// The same way, and the CPU looks before each switch whether another one is still on the stack where it
 /// wants to go. That is counted, and it waits until the other one has left: a way that does not prevent
-/// it shows that, and damages nothing. It counts as well how often its timer was due during a switch,
+/// it shows that, and damages nothing. So no try may say that all was right without a look at that number,
+/// see `seen`. It counts as well how often its timer was due during a switch,
 /// how long each task ran, and how long a CPU halted beside a task that was ready.
 pub struct Watched<W>(PhantomData<W>);
 
@@ -140,6 +141,7 @@ sharing! {
     ToHalted: "to_halted" {}
     EveningOut: "evening_out" {}
     Both: "both" {}
+    TakingHalf: "taking_half" {}
     Watched<OneQueue>: "one_queue" {
         const IS_WATCHED: bool = true;
     }
@@ -385,17 +387,15 @@ pub struct Ran {
     pub halts: u64,
     /// How often a turn was over and the task went on, although more tasks were there than CPUs.
     pub went_on: u64,
-    /// See `Watched`: how often a CPU wanted to go to a stack that another one had not left, and how often
-    /// its timer was due during a switch.
-    pub met: u64,
+    /// See `Watched`: how often the timer of a CPU was due during a switch.
     pub between: u64,
 }
 
 fn all_cpus(of: fn(&Own) -> &AtomicU64) -> u64 {
-    CPUS.iter().map(|cpu| of(&cpu.tasks).load(Relaxed)).sum()
+    CPUS.iter().map(|cpu| of(&cpu.tasks).load(Acquire)).sum()
 }
 
-/// `met` of the tasks that run now, so far.
+/// How often a CPU wanted to go to a stack that another one had not left, since `on`. See `Watched`.
 pub fn met_count() -> u64 {
     all_cpus(|own| &own.watched.met)
 }
@@ -405,8 +405,9 @@ pub fn halt_count() -> u64 {
     all_cpus(|own| &own.halts)
 }
 
+/// Who sees the new number also sees what led to it.
 fn add_one(counter: &AtomicU64) {
-    counter.store(counter.load(Relaxed) + 1, Relaxed);
+    counter.store(counter.load(Relaxed) + 1, Release);
 }
 
 /// Starts tasks with the numbers from 0 on, and lets the first `cpus` CPUs run them until all have
@@ -515,9 +516,6 @@ fn begin<W: Sharing>(
             calls
         });
     }
-    if W::IS_WATCHED && HALTED_BESIDE_WORK.load(Relaxed) == NOT_LOOKED {
-        HALTED_BESIDE_WORK.store(0, Relaxed);
-    }
     apic::handle_timer(timer::<W>);
     const ALL: [usize; MOST] = {
         let mut all = [0; MOST];
@@ -531,6 +529,10 @@ fn begin<W: Sharing>(
     run::on(&ALL[..cpus], name, limit_us, &|_| until_all_ended::<W>());
     apic::handle_timer_without_tasks();
     STARTED.store(0, Relaxed);
+    if W::IS_WATCHED {
+        IS_SEEN.store(true, Relaxed);
+        MET.fetch_add(met_count(), Relaxed);
+    }
 
     let tasks = &OF_TASKS[..tasks];
     let all = |of: fn(&Task) -> &AtomicU64| tasks.iter().map(move |task| of(task).load(Relaxed));
@@ -546,7 +548,6 @@ fn begin<W: Sharing>(
         cut_too_early: all(|task| &task.shortest_cut).any(|cut| cut < turn),
         halts: halt_count(),
         went_on: all_cpus(|own| &own.went_on),
-        met: met_count(),
         between: all_cpus(|own| &own.watched.between),
     }
 }
@@ -800,20 +801,32 @@ pub fn longest_step() -> u64 {
     watched.longest_step.swap(0, Relaxed)
 }
 
-/// See `halted_beside_work`.
-static HALTED_BESIDE_WORK: AtomicU64 = AtomicU64::new(NOT_LOOKED);
-const NOT_LOOKED: u64 = u64::MAX;
+static IS_SEEN: AtomicBool = AtomicBool::new(false);
+static MET: AtomicU64 = AtomicU64::new(0);
+static HALTED_BESIDE_WORK: AtomicU64 = AtomicU64::new(0);
 
-/// The longest time, since this was asked last, that a CPU halted while a task was ready that it could
-/// run. That may be so for a moment, until the message has come or the CPU compares the queues. Nothing if
-/// no way was `Watched`.
-pub fn halted_beside_work() -> Option<u64> {
-    Some(HALTED_BESIDE_WORK.swap(NOT_LOOKED, Relaxed)).filter(|longest| *longest != NOT_LOOKED)
+/// Of all runs with a way that is `Watched`, since this was asked last.
+pub struct Seen {
+    /// See `met_count`.
+    pub met: u64,
+    /// The longest time that a CPU halted while a task was ready that it could run. That may be so for a
+    /// moment, until the message has come or the CPU compares the queues.
+    pub halted_beside_work: u64,
+}
+
+/// Nothing if there was no such run.
+pub fn seen() -> Option<Seen> {
+    let [met, halted_beside_work] = [&MET, &HALTED_BESIDE_WORK].map(|seen| seen.swap(0, Relaxed));
+    IS_SEEN.swap(false, Relaxed).then_some(Seen {
+        met,
+        halted_beside_work,
+    })
 }
 
 /// Who takes a task looks which CPUs have halted since it was ready. A task that nobody takes is not seen
 /// here, but then the time of the try runs out. One that was woken through a list or a lock counts as
-/// ready from now on only.
+/// ready from now on only. The times come from the clocks of several CPUs, and only a long one decides
+/// anything.
 fn look_for_halts<W: Sharing>(number: usize, now: u64) {
     let task = &OF_TASKS[number];
     let watched = &task.watched;

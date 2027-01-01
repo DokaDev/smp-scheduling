@@ -6,7 +6,7 @@ use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed};
 use smp_scheduling::way::OneQueue;
 
 use super::meeting::{ENOUGH, Edge, MOST_ROUNDS, NO_ANSWER_US, work};
-use super::{LIMIT_US, Tries, counts};
+use super::{LIMIT_US, Tries, counts, turn_if_needed};
 use crate::tasks::{self, HaltsTooLate, NO_END, Sharing, TASKS, Watched};
 use crate::{apic, cpu};
 
@@ -64,19 +64,13 @@ pub fn woken_by_interrupts<W: Sharing>(tries: &mut Tries, cpus: usize, tasks: us
         awake.fetch_add(1, Relaxed);
     };
     let mut all_ended = true;
-    let [
-        mut blocks,
-        mut between,
-        mut turns,
-        mut moves,
-        mut halts,
-        mut met,
-    ] = [0; 6];
+    let [mut blocks, mut between, mut turns, mut moves, mut halts] = [0; 5];
     while blocks == 0 || tasks > cpus && between < OFTEN_ENOUGH && blocks < MOST_BLOCKS {
         given.store(0, Relaxed);
         awake.store(0, Relaxed);
         let ran = tasks::interrupted(EVERY_US, &wakes, || {
-            tasks::on::<W>(cpus, tasks, "interrupts", LIMIT_US, NO_END, &work)
+            let turn_us = turn_if_needed::<W>();
+            tasks::on::<W>(cpus, tasks, "interrupts", LIMIT_US, turn_us, &work)
         });
         all_ended &= ran.ended == tasks;
         blocks += 1;
@@ -84,19 +78,18 @@ pub fn woken_by_interrupts<W: Sharing>(tries: &mut Tries, cpus: usize, tasks: us
         turns += ran.turns;
         moves += ran.moves;
         halts += ran.halts;
-        met += ran.met;
     }
     let wrong = wrong.into_inner();
     print!(
         "WOKEN_BY_INTERRUPTS way={} cpus={cpus} tasks={tasks} all_ended={all_ended} blocks={blocks} \
          wakeups={} due_between_two_tasks={between} turns={turns} moves={moves} halts={halts} \
-         messages={} stack_in_use={met} wrong={wrong}",
+         messages={} wrong={wrong}",
         W::NAME,
         blocks * (sleeps * sleepers) as u64,
         apic::sent_count() - before,
     );
     let often_enough = between >= OFTEN_ENOUGH || tasks <= cpus;
-    tries.ends(all_ended && often_enough && met == 0 && wrong == 0);
+    tries.ends(all_ended && often_enough && wrong == 0);
 }
 
 /// How late it was says something about the timer and the machine underneath, and is only printed.
@@ -104,7 +97,8 @@ pub fn until_a_time<W: Sharing>(tries: &mut Tries, cpus: usize, tasks: usize) {
     const SLEEPS: u64 = 20;
 
     let [too_early, latest] = [const { AtomicU64::new(0) }; 2];
-    let ran = tasks::on::<W>(cpus, tasks, "until_a_time", LIMIT_US, NO_END, &|task| {
+    let turn_us = turn_if_needed::<W>();
+    let ran = tasks::on::<W>(cpus, tasks, "until_a_time", LIMIT_US, turn_us, &|task| {
         for sleep in 0..SLEEPS {
             // Another order than that of the numbers, and now and then a time that has passed.
             let us = (task as u64 * 7 + sleep * 13) % 32 * 10;
@@ -118,10 +112,12 @@ pub fn until_a_time<W: Sharing>(tries: &mut Tries, cpus: usize, tasks: usize) {
     });
     let [too_early, latest] = [too_early, latest].map(AtomicU64::into_inner);
     print!(
-        "SLEEPS_UNTIL way={} cpus={cpus} tasks={tasks} ended={} sleeps={} halts={} latest_us={} too_early={too_early}",
+        "SLEEPS_UNTIL way={} cpus={cpus} tasks={tasks} ended={} sleeps={} moves={} halts={} \
+         latest_us={} too_early={too_early}",
         W::NAME,
         ran.ended,
         SLEEPS * tasks as u64,
+        ran.moves,
         ran.halts,
         apic::to_us(latest),
     );
@@ -204,5 +200,9 @@ fn before_the_halt<W: Sharing>(tries: &mut Tries, interrupts_on: &str, lies_expe
         too_late / rounds
     );
     let both_sides = (rounds / 10..rounds - rounds / 10).contains(&ran);
-    tries.ends((lay > 0) == lies_expected && (both_sides || lay == ENOUGH));
+    tries.ends(if lies_expected {
+        lay >= ENOUGH
+    } else {
+        lay == 0 && both_sides
+    });
 }
