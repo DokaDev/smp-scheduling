@@ -119,6 +119,8 @@ pub trait Way: 'static {
     const SAVED: Saved = Saved::PutBackByLeft;
     const NOTED: Noted = Noted::BeforeLastLook;
     const HELD: Held = Held::OneAtATime;
+    /// Whether others can see which tasks run, for who looks in a loop before it sleeps.
+    const SHOWS_RUNNING: bool = false;
 }
 
 /// All ready tasks in one queue. Each CPU takes the next one.

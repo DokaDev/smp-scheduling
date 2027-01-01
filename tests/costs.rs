@@ -14,6 +14,7 @@ use smp_locks::exchange::Exchange;
 use smp_locks::mcs::Mcs;
 use smp_locks::memory::{Memory, Real, RealPlain, Word};
 use smp_locks::ticket::Ticket;
+use smp_scheduling::sleeping::{Count, SleepingLock};
 use smp_scheduling::waiters::Waiters;
 use smp_scheduling::way::{
     EveningOut, Fixed, Halted, LockHeld, OneQueue, PassedOver, Queues, TAKES, Takes, Taking,
@@ -116,6 +117,9 @@ impl Way for ToHalted {
 struct Set<L: Lock<Counting>, W: Way> {
     scheduler: Box<Scheduler<Counting, L, W, CPUS, TASKS>>,
     waiters: Box<Waiters<Counting, L, CPUS>>,
+    free: Box<SleepingLock<Counting, L, CPUS, false>>,
+    handed: Box<SleepingLock<Counting, L, CPUS, true>>,
+    count: Box<Count<Counting, L, CPUS>>,
     way: PhantomData<W>,
 }
 
@@ -126,6 +130,9 @@ impl<L: Lock<Counting>, W: Way> Set<L, W> {
         let set = Self {
             scheduler: Box::new(Scheduler::NEW),
             waiters: Box::new(Waiters::NEW),
+            free: Box::new(SleepingLock::NEW),
+            handed: Box::new(SleepingLock::NEW),
+            count: Box::new(Count::NEW),
             way: PhantomData,
         };
         set.scheduler.set_turn(1);
@@ -246,10 +253,31 @@ fn costs<L: Lock<Counting>, W: Way>() -> [usize; ROWS.len()] {
             let set = set();
             count(|| assert!(set.waiters.wake_first(&set.on(0)).is_empty()))
         },
+        {
+            let set = set();
+            count(|| {
+                assert!(set.free.take(&set.on(0)));
+                assert!(set.free.give_back(&set.on(0)).is_empty());
+            })
+        },
+        {
+            let set = set();
+            count(|| {
+                assert!(set.handed.take(&set.on(0)));
+                assert!(set.handed.give_back(&set.on(0)).is_empty());
+            })
+        },
+        {
+            let set = set();
+            count(|| {
+                assert!(set.count.give(&set.on(0)).is_empty());
+                assert!(set.count.take(&set.on(0)));
+            })
+        },
     ]
 }
 
-const ROWS: [&str; 14] = [
+const ROWS: [&str; 17] = [
     "gives up, nobody else is ready",
     "gives up for another one",
     "sleeps, another one runs",
@@ -264,6 +292,9 @@ const ROWS: [&str; 14] = [
     "notes in a list that it waits, and leaves it",
     "looks and notes at once",
     "wakes the first of a list, nobody waits",
+    "takes a sleeping lock, gives it back: free",
+    "the same, handed over",
+    "gives one to a count and takes it",
 ];
 
 /// A name and its costs for each column.

@@ -19,6 +19,7 @@
 
 mod list;
 pub mod scheduler;
+pub mod sleeping;
 pub mod waiters;
 pub mod way;
 
@@ -34,7 +35,8 @@ pub enum Why {
     GivesUp,
     /// The running task waits for a wakeup. If one has come since it last slept, it goes on at once.
     Sleeps,
-    /// The same, and the wakeup comes at this time. Nobody else wakes it meanwhile.
+    /// The same, and the wakeup comes at this time, from the timer of the CPU on which it fell asleep.
+    /// Nobody else wakes it meanwhile.
     SleepsUntil(Time),
     /// The running task has ended. Its number and its stack are free after `left`.
     Ends,

@@ -133,17 +133,28 @@ impl<M: Memory> List<M> {
                 }
                 at = links(at).behind.read() - 1;
             }
-            if at == first {
-                return self.take_first(links);
-            }
-            if at == last {
-                return self.take_last(links);
-            }
-            let Links { behind, before } = links(at);
-            let (behind, before) = (behind.read(), before.read());
-            links(before - 1).behind.write(behind);
-            links(behind - 1).before.write(before);
+            self.take_out(links, at);
             Some(at)
+        }
+    }
+
+    /// This one.
+    ///
+    /// # Safety
+    /// As above, and the task is in this list.
+    pub unsafe fn take_out<'a>(&self, links: impl Fn(usize) -> &'a Links<M>, task: usize) {
+        // SAFETY: the caller sees to it.
+        unsafe {
+            if self.first.read() == task + 1 {
+                self.take_first(links);
+            } else if self.last.read() == task + 1 {
+                self.take_last(links);
+            } else {
+                let Links { behind, before } = links(task);
+                let (behind, before) = (behind.read(), before.read());
+                links(before - 1).behind.write(behind);
+                links(behind - 1).before.write(before);
+            }
         }
     }
 }

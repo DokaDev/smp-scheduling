@@ -1,0 +1,163 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+//! What a task can wait for while it sleeps: a lock, and a count.
+//!
+//! `take` says whether the running task has it now. If not, the task is noted and has to sleep, with
+//! `next` and `Why::Sleeps`, and then calls `take` again.
+
+use core::sync::atomic::Ordering::{Acquire, Relaxed, Release};
+
+use smp_locks::Lock;
+use smp_locks::memory::{Memory, Plain, Word};
+
+use crate::waiters::Waiters;
+use crate::way::Way;
+use crate::{Calls, Here};
+
+/// In `SleepingLock::holder`, below the number. Always there while somebody is in the list.
+const SOMEBODY_WAITS: usize = 1;
+
+/// A lock that is held by a task and not by a CPU: its holder can sleep and be cut off.
+///
+/// If it is not `HANDED` over, it is free as soon as it is given back. Whoever comes first gets it, and
+/// that is often not the one that was woken, which then waits again behind all others. If it is, it
+/// belongs to the one that has waited longest before that one runs.
+#[repr(align(128))]
+pub struct SleepingLock<M: Memory, L: Lock<M>, const CPUS: usize, const HANDED: bool> {
+    /// Number of the task, + 1, times 2. Or none. And `SOMEBODY_WAITS`.
+    holder: M::Word,
+    waiters: Waiters<M, L, CPUS>,
+}
+
+impl<M: Memory, L: Lock<M>, const CPUS: usize, const HANDED: bool>
+    SleepingLock<M, L, CPUS, HANDED>
+{
+    pub const NEW: Self = Self {
+        holder: M::Word::ZERO,
+        waiters: Waiters::NEW,
+    };
+
+    pub fn take<W: Way, const TASKS: usize>(&self, here: &Here<'_, M, L, W, CPUS, TASKS>) -> bool {
+        self.try_take(here) || {
+            let me = number(here);
+            !self.waiters.enter_unless(here, || self.has_it_or_notes(me))
+        }
+    }
+
+    /// Without waiting.
+    pub fn try_take<W: Way, const TASKS: usize>(
+        &self,
+        here: &Here<'_, M, L, W, CPUS, TASKS>,
+    ) -> bool {
+        self.holder.load(Relaxed) == 0
+            && self
+                .holder
+                .compare_exchange(0, number(here), Acquire, Relaxed)
+                .is_ok()
+    }
+
+    /// Whether somebody has it and runs on a CPU right now. As long as that is so it can come free
+    /// sooner than a task falls asleep and wakes up.
+    pub fn holder_runs<W: Way, const TASKS: usize>(
+        &self,
+        here: &Here<'_, M, L, W, CPUS, TASKS>,
+    ) -> bool {
+        let holder = (self.holder.load(Relaxed) / 2).checked_sub(1);
+        holder.is_some_and(|task| here.is_on_a_cpu(task))
+    }
+
+    /// Who has it.
+    pub fn holder(&self) -> Option<usize> {
+        (self.holder.load(Relaxed) / 2).checked_sub(1)
+    }
+
+    /// By the task that has it.
+    pub fn give_back<W: Way, const TASKS: usize>(
+        &self,
+        here: &Here<'_, M, L, W, CPUS, TASKS>,
+    ) -> Calls {
+        if HANDED {
+            let me = number(here);
+            if (self.holder.compare_exchange(me, 0, Release, Relaxed)).is_ok() {
+                return Calls::NOBODY;
+            }
+            // Nobody else writes it now: who wants to note something does it behind the same lock, and
+            // finds it noted.
+            return self.waiters.wake_first_and(here, |first| {
+                let next = first.map_or(0, |task| ((task + 1) * 2) | SOMEBODY_WAITS);
+                self.holder.store(next, Release);
+            });
+        }
+        // The note stays, so nobody takes it the short way and loses it.
+        let old = self.holder.fetch_add(number(here).wrapping_neg(), Release);
+        if old & SOMEBODY_WAITS == 0 {
+            return Calls::NOBODY;
+        }
+        self.waiters.wake_first_and(here, |first| {
+            // Only here it is taken away, behind the same lock behind which it is made.
+            if first.is_none() && self.holder.load(Relaxed) & SOMEBODY_WAITS != 0 {
+                self.holder
+                    .fetch_add(SOMEBODY_WAITS.wrapping_neg(), Relaxed);
+            }
+        })
+    }
+
+    /// Behind the lock of the list. Who gives it back after the note takes this lock too, and finds the
+    /// task in the list.
+    fn has_it_or_notes(&self, me: usize) -> bool {
+        let mut old = self.holder.load(Relaxed);
+        loop {
+            let holder = old & !SOMEBODY_WAITS;
+            if holder == me {
+                return true;
+            }
+            if holder != 0 && old & SOMEBODY_WAITS != 0 {
+                return false;
+            }
+            let new = old | if holder == 0 { me } else { SOMEBODY_WAITS };
+            match self.holder.compare_exchange(old, new, Acquire, Relaxed) {
+                Ok(_) => return holder == 0,
+                Err(newer) => old = newer,
+            }
+        }
+    }
+}
+
+fn number<M: Memory, L: Lock<M>, W: Way, const CPUS: usize, const TASKS: usize>(
+    here: &Here<'_, M, L, W, CPUS, TASKS>,
+) -> usize {
+    (here.running().expect("a task waits") + 1) * 2
+}
+
+/// So many can be taken without waiting. What is given while nobody waits is there for who comes later.
+#[repr(align(128))]
+pub struct Count<M: Memory, L: Lock<M>, const CPUS: usize> {
+    /// Behind the lock of the list.
+    there: M::Plain,
+    waiters: Waiters<M, L, CPUS>,
+}
+
+impl<M: Memory, L: Lock<M>, const CPUS: usize> Count<M, L, CPUS> {
+    /// None are there.
+    pub const NEW: Self = Self {
+        there: M::Plain::ZERO,
+        waiters: Waiters::NEW,
+    };
+
+    pub fn take<W: Way, const TASKS: usize>(&self, here: &Here<'_, M, L, W, CPUS, TASKS>) -> bool {
+        // SAFETY: behind the lock of the list.
+        !self.waiters.enter_unless(here, || unsafe {
+            let there = self.there.read();
+            if there > 0 {
+                self.there.write(there - 1);
+            }
+            there > 0
+        })
+    }
+
+    pub fn give<W: Way, const TASKS: usize>(&self, here: &Here<'_, M, L, W, CPUS, TASKS>) -> Calls {
+        // SAFETY: as above.
+        self.waiters.wake_first_and(here, |_| unsafe {
+            self.there.write(self.there.read() + 1);
+        })
+    }
+}

@@ -5,6 +5,9 @@
 //! two it can be woken or cut off, and nothing is lost by that: wakeups are counted. What can be lost
 //! is what happens between its look at the thing and its note. So it notes first and looks again, or
 //! does both behind the lock of the list.
+//!
+//! When it runs again it looks again, with the same call. A wakeup that was meant for something else
+//! then does no harm: the task is still in the list and keeps its place.
 
 use smp_locks::Lock;
 use smp_locks::memory::Memory;
@@ -35,7 +38,7 @@ impl<M: Memory, L: Lock<M>, const CPUS: usize> Waiters<M, L, CPUS> {
     }
 
     /// The running task waits, unless `there` says that what it waits for is there. Returns whether it
-    /// has to sleep now. Who changes what `there` looks at wakes afterwards.
+    /// has to sleep now, and then to call this again. Who changes what `there` looks at wakes afterwards.
     pub fn enter_unless<W: Way, const TASKS: usize>(
         &self,
         here: &Here<'_, M, L, W, CPUS, TASKS>,
@@ -44,9 +47,16 @@ impl<M: Memory, L: Lock<M>, const CPUS: usize> Waiters<M, L, CPUS> {
         let task = here.running().expect("a task waits");
         self.locked(here.cpu(), |tasks| {
             let waits = !there();
-            if waits {
-                // SAFETY: behind the lock, and a task that runs waits nowhere else.
-                unsafe { tasks.append(|task| here.waits(task), task) };
+            // SAFETY: behind the lock, and a task waits in one list at a time.
+            unsafe {
+                if waits != here.is_noted(task) {
+                    if waits {
+                        tasks.append(|task| here.waits(task), task);
+                    } else {
+                        tasks.take_out(|task| here.waits(task), task);
+                    }
+                    here.note(task, waits);
+                }
             }
             waits
         })
@@ -58,9 +68,12 @@ impl<M: Memory, L: Lock<M>, const CPUS: usize> Waiters<M, L, CPUS> {
         let task = here.running().expect("a task waits");
         // SAFETY: behind the lock.
         self.locked(here.cpu(), |tasks| unsafe {
-            tasks
-                .take_if(|task| here.waits(task), |other| other == task)
-                .is_some()
+            let noted = here.is_noted(task);
+            if noted {
+                tasks.take_out(|task| here.waits(task), task);
+                here.note(task, false);
+            }
+            noted
         })
     }
 
@@ -69,7 +82,16 @@ impl<M: Memory, L: Lock<M>, const CPUS: usize> Waiters<M, L, CPUS> {
         &self,
         here: &Here<'_, M, L, W, CPUS, TASKS>,
     ) -> Calls {
-        match self.take_first(here) {
+        self.wake_first_and(here, |_| ())
+    }
+
+    /// The same. Who it is, if anybody waits, is told behind the lock of the list.
+    pub(crate) fn wake_first_and<W: Way, const TASKS: usize>(
+        &self,
+        here: &Here<'_, M, L, W, CPUS, TASKS>,
+        tell: impl FnOnce(Option<usize>),
+    ) -> Calls {
+        match self.take_first(here, tell) {
             Some(task) => here.wake(task),
             None => Calls::NOBODY,
         }
@@ -83,7 +105,7 @@ impl<M: Memory, L: Lock<M>, const CPUS: usize> Waiters<M, L, CPUS> {
         let mut calls = Calls::NOBODY;
         // At most as many as there are tasks: one that is woken can come back at once.
         for _ in 0..TASKS {
-            match self.take_first(here) {
+            match self.take_first(here, |_| ()) {
                 Some(task) => calls = calls.and(here.wake(task)),
                 None => break,
             }
@@ -94,10 +116,16 @@ impl<M: Memory, L: Lock<M>, const CPUS: usize> Waiters<M, L, CPUS> {
     fn take_first<W: Way, const TASKS: usize>(
         &self,
         here: &Here<'_, M, L, W, CPUS, TASKS>,
+        tell: impl FnOnce(Option<usize>),
     ) -> Option<usize> {
         // SAFETY: behind the lock.
         self.locked(here.cpu(), |tasks| unsafe {
-            tasks.take_first(|task| here.waits(task))
+            let first = tasks.take_first(|task| here.waits(task));
+            if let Some(task) = first {
+                here.note(task, false);
+            }
+            tell(first);
+            first
         })
     }
 

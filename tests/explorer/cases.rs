@@ -8,9 +8,11 @@ use smp_scheduling::way::{
 };
 
 use crate::flows::Case;
+use crate::machine::After::{Free, HandedOver};
 use crate::machine::How::{AtOnce, Counted, LookThenNote, NoteThenLook};
 use crate::machine::Step::{
-    Get, Give, GiveUp, LoopUntil, Set, SetAndWakeAll, Sleep, StartAgain, Wait, Wake,
+    Add, Get, Give, GiveBack, GiveOne, GiveUp, LoopThenTake, LoopUntil, Set, SetAndWakeAll, Sleep,
+    SleepUntil, StartAfterTheEnd, StartAgain, Take, TakeOne, Wait, WaitForTheEnd, Wake,
 };
 use crate::machine::{Machine, Steps};
 
@@ -73,6 +75,8 @@ pub struct Part {
 /// Two accesses to the registers of a task that nothing orders.
 const TWO_ON_ONE_STACK: &str = "nothing orders that and another access";
 const STUCK: &str = "nobody can go on";
+/// The same, and the first CPU waits for the second one in the library.
+const IN_A_CIRCLE: &str = "nobody can go on: CPU 0 waits at src/scheduler.rs";
 
 fn named(name: &'static str, make: impl Fn() -> Box<dyn Case> + Send + Sync + 'static) -> Named {
     Named {
@@ -260,6 +264,14 @@ fn orders() -> Vec<Named> {
         tasks::<OneQueue, 2, 2>("one queue, give up", GIVE_UP),
         tasks::<OneQueue, 2, 2>("one queue, sleeps, wakes", WAKES),
         tasks::<OneQueue, 2, 2>("one queue, a number again", AGAIN),
+        tasks::<OneQueue, 2, 2>(
+            "one queue, waits for the end",
+            [&[Wake(1)], &[StartAfterTheEnd(0)]],
+        ),
+        tasks::<OneQueue, 2, 3>(
+            "one queue, waits for the end, gives the number back",
+            [&[], &[WaitForTheEnd(0)], &[StartAgain(0)]],
+        ),
         tasks::<PassedOver, 2, 2>("passed over, give up", GIVE_UP),
         tasks::<PassedOver, 2, 2>("passed over, a number again", AGAIN),
         tasks::<PassedOver, 2, 3>("passed over, three", [&[GiveUp], &[], &[GiveUp]]),
@@ -283,8 +295,98 @@ fn part(name: &'static str, cases: Vec<Named>) -> Part {
     }
 }
 
+/// Like `OneQueue`, and others see which tasks run.
+struct ShowsRunning;
+
+impl Way for ShowsRunning {
+    const QUEUES: Queues = Queues::One;
+    const SHOWS_RUNNING: bool = true;
+}
+
+/// What tasks wait with.
+fn sleeping() -> Vec<Named> {
+    const FREE: Steps = &[Take(Free), Add, GiveBack(Free)];
+    const HANDED: Steps = &[Take(HandedOver), Add, GiveBack(HandedOver)];
+    const HANDED_TWICE: Steps = &[
+        Take(HandedOver),
+        Add,
+        GiveBack(HandedOver),
+        Take(HandedOver),
+        Add,
+        GiveBack(HandedOver),
+    ];
+    const LOOPS: Steps = &[LoopThenTake, Add, GiveBack(Free)];
+    let watched = |name, steps, ends| {
+        named(name, move || {
+            Box::new(Machine::<OneQueue, 2, 2>::watched(steps, ends))
+        })
+    };
+    vec![
+        tasks::<OneQueue, 2, 2>("free, 2 tasks", [FREE; 2]),
+        tasks::<OneQueue, 2, 3>("free, 3 tasks", [FREE; 3]),
+        tasks::<OneQueue, 2, 2>(
+            "free, gives up with it",
+            [&[Take(Free), GiveUp, Add, GiveBack(Free)], FREE],
+        ),
+        tasks::<OneQueue, 2, 2>("handed over, 2 tasks", [HANDED; 2]),
+        tasks::<OneQueue, 2, 3>("handed over, 3 tasks", [HANDED; 3]),
+        tasks::<OneQueue, 2, 2>("handed over, one takes it twice", [HANDED_TWICE, HANDED]),
+        tasks::<OneQueue, 2, 2>(
+            "handed over, gives up with it",
+            [
+                &[Take(HandedOver), GiveUp, Add, GiveBack(HandedOver)],
+                HANDED,
+            ],
+        ),
+        tasks::<ShowsRunning, 2, 2>("loops, 2 tasks", [LOOPS; 2]),
+        tasks::<ShowsRunning, 2, 2>(
+            "loops, gives up with it",
+            [&[LoopThenTake, GiveUp, Add, GiveBack(Free)], LOOPS],
+        ),
+        // A wakeup that has nothing to do with the lock.
+        tasks::<OneQueue, 2, 2>(
+            "free, one wakeup too many",
+            [FREE, &[Take(Free), Add, Wake(0), GiveBack(Free)]],
+        ),
+        tasks::<OneQueue, 2, 2>(
+            "handed over, one wakeup too many",
+            [
+                HANDED,
+                &[Take(HandedOver), Add, Wake(0), GiveBack(HandedOver)],
+            ],
+        ),
+        tasks::<OneQueue, 2, 2>("count", [&[TakeOne, Get], &[Give, GiveOne]]),
+        tasks::<OneQueue, 2, 3>(
+            "count, two take",
+            [&[TakeOne], &[TakeOne], &[GiveOne, GiveOne]],
+        ),
+        tasks::<OneQueue, 2, 2>("waits for the end", [&[GiveUp], &[StartAfterTheEnd(0)]]),
+        watched(
+            "all end, nobody notices anything",
+            [&[Sleep], &[Wake(0)]],
+            true,
+        ),
+        watched(
+            "two wait for each other",
+            [&[StartAfterTheEnd(1)], &[StartAfterTheEnd(0)]],
+            false,
+        ),
+        tasks::<OneQueue, 2, 2>("until a time", [&[SleepUntil(2)], &[SleepUntil(1)]]),
+        tasks::<OneQueue, 2, 2>(
+            "until a time, twice",
+            [&[SleepUntil(1), SleepUntil(2)], &[GiveUp]],
+        ),
+        watched(
+            "until a time, nobody notices anything",
+            [&[SleepUntil(1), Wake(1)], &[Sleep]],
+            true,
+        ),
+        watched("one waits for good", [&[Sleep], &[GiveUp]], false),
+    ]
+}
+
 /// Each with more than 300,000 states.
-const LARGE: [(&str, &str); 16] = [
+const LARGE: [(&str, &str); 17] = [
     ("passed-over", "3 CPUs, no CPU to spare"),
     ("waited-for", "3 CPUs, no CPU to spare"),
     ("lock-held", "3 CPUs, no CPU to spare"),
@@ -301,6 +403,7 @@ const LARGE: [(&str, &str); 16] = [
     ("both", "2 CPUs, there and back"),
     ("both", "2 CPUs, there and back, spread"),
     ("waiters", "two wait, note, then look"),
+    ("sleeping", "handed over, 3 tasks"),
 ];
 
 pub fn parts() -> Vec<Part> {
@@ -344,6 +447,10 @@ pub fn parts() -> Vec<Part> {
             evening_out::<EveningOutToHalted, 3>(),
         ),
         part("both", evening_out::<Both, 3>()),
+        Part {
+            source: "src/sleeping.rs",
+            ..part("sleeping", sleeping())
+        },
         Part {
             name: "orders",
             source: "src/scheduler.rs",
@@ -391,11 +498,8 @@ pub fn parts() -> Vec<Part> {
                     [&[], &[StartAgain(0)]],
                 )
                 .wrong(TWO_ON_ONE_STACK),
-                tasks::<WaitedForInTwoSteps, 2, 3>(
-                    "waits, in two steps",
-                    [&[GiveUp], &[GiveUp], &[GiveUp]],
-                )
-                .wrong(STUCK),
+                tasks::<WaitedForInTwoSteps, 2, 2>("waits, in two steps", [&[GiveUp], &[GiveUp]])
+                    .wrong(IN_A_CIRCLE),
                 tasks::<NotesTooLate, 2, 2>("notes after the last look", NO_CPU_TO_SPARE)
                     .wrong(STUCK),
                 tasks::<TakingNotesTooLate, 2, 2>(

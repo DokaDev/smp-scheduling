@@ -11,9 +11,10 @@ use std::sync::atomic::Ordering::{AcqRel, Acquire, Relaxed, Release};
 
 use smp_locks::Lock;
 use smp_locks::memory::{Memory, Plain, Word};
+use smp_scheduling::sleeping::{Count, SleepingLock};
 use smp_scheduling::waiters::Waiters;
 use smp_scheduling::way::Way;
-use smp_scheduling::{Calls, Here, Next, Scheduler, Why};
+use smp_scheduling::{Calls, Here, Next, Scheduler, Time, Why};
 
 use crate::flows::{Alone, Case, Explored, Shared};
 
@@ -42,12 +43,25 @@ pub enum Step {
     GiveUp,
     /// Until a wakeup.
     Sleep,
+    SleepUntil(Time),
     Wake(usize),
     /// Writes and reads something that only the wakeup hands on.
     Give,
     Get,
     /// Waits in a loop until this task has ended and its stack is free, and starts it once more.
     StartAgain(usize),
+    /// The same, but sleeps until then.
+    StartAfterTheEnd(usize),
+    /// Sleeps until then, and does not want the number.
+    WaitForTheEnd(usize),
+    Take(After),
+    GiveBack(After),
+    /// Looks in a loop as long as the holder runs, then `Take(Free)`.
+    LoopThenTake,
+    /// Adds 1 to a plain word, a read and a write.
+    Add,
+    TakeOne,
+    GiveOne,
     /// What tasks wait for is there from now on. Without a wakeup, and with one for each in the list.
     Set,
     SetAndWakeAll,
@@ -69,12 +83,31 @@ pub enum How {
     LookThenNote,
 }
 
+/// What becomes of a sleeping lock that is given back.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum After {
+    Free,
+    HandedOver,
+}
+
+/// What a task does after a step.
+enum Then {
+    GoesOn,
+    Leaves(Why),
+    /// Sleeps, and does the same step once more.
+    Repeats,
+}
+
 pub type Steps = &'static [Step];
 
 pub struct Machine<W: Way, const CPUS: usize, const TASKS: usize> {
     steps: [Steps; TASKS],
     scheduler: Scheduler<Explored, L, W, CPUS, TASKS>,
     waiters: Waiters<Explored, L, CPUS>,
+    free: SleepingLock<Explored, L, CPUS, false>,
+    handed: SleepingLock<Explored, L, CPUS, true>,
+    added: Alone,
+    count: Count<Explored, L, CPUS>,
     there: Shared,
     given: Alone,
     registers: [Alone; TASKS],
@@ -84,6 +117,9 @@ pub struct Machine<W: Way, const CPUS: usize, const TASKS: usize> {
     begins: Option<usize>,
     /// How many others have halted then.
     halted: usize,
+    /// Whether all tasks end, or wait for good and somebody notices that. `None`: nobody looks.
+    ends: Option<bool>,
+    noticed: Shared,
 }
 
 impl<W: Way, const CPUS: usize, const TASKS: usize> Machine<W, CPUS, TASKS> {
@@ -98,6 +134,10 @@ impl<W: Way, const CPUS: usize, const TASKS: usize> Machine<W, CPUS, TASKS> {
             steps,
             scheduler: Scheduler::NEW,
             waiters: Waiters::NEW,
+            free: SleepingLock::NEW,
+            handed: SleepingLock::NEW,
+            added: Alone::ZERO,
+            count: Count::NEW,
             there: Shared::ZERO,
             given: Alone::ZERO,
             registers: [const { Alone::ZERO }; TASKS],
@@ -105,6 +145,8 @@ impl<W: Way, const CPUS: usize, const TASKS: usize> Machine<W, CPUS, TASKS> {
             ended: Shared::ZERO,
             begins: None,
             halted: 0,
+            ends: None,
+            noticed: Shared::ZERO,
         };
         // SAFETY: no CPU runs yet, and the lock keeps no address.
         let here = unsafe { machine.scheduler.here(0) };
@@ -152,6 +194,14 @@ impl<W: Way, const CPUS: usize, const TASKS: usize> Machine<W, CPUS, TASKS> {
         machine
     }
 
+    /// Every CPU that halts looks whether all only wait.
+    pub fn watched(steps: [Steps; TASKS], ends: bool) -> Self {
+        Self {
+            ends: Some(ends),
+            ..Self::new(steps)
+        }
+    }
+
     fn send(&self, calls: Calls) {
         for cpu in calls {
             self.call(cpu);
@@ -164,15 +214,19 @@ impl<W: Way, const CPUS: usize, const TASKS: usize> Machine<W, CPUS, TASKS> {
         self.messages[cpu].swap(1, Release);
     }
 
-    fn halt(&self, here: &Here<'_, Explored, L, W, CPUS, TASKS>, me: usize) {
-        // The timer comes at some time, which can be at once.
-        if here.due().is_some() {
-            return;
+    /// Returns what time it is afterwards. Each CPU has a clock of its own, which goes on only here: up
+    /// to the time for which the timer is set.
+    fn halt(&self, here: &Here<'_, Explored, L, W, CPUS, TASKS>, me: usize, now: Time) -> Time {
+        if let Some(time) = here.due() {
+            let now = now.max(time);
+            self.send(here.timer(now).calls);
+            return now;
         }
         let message = &self.messages[me];
         while message.compare_exchange(1, 0, Acquire, Relaxed).is_err() {
             Explored::pause();
         }
+        now
     }
 
     /// How often a task ends.
@@ -180,7 +234,7 @@ impl<W: Way, const CPUS: usize, const TASKS: usize> Machine<W, CPUS, TASKS> {
         let steps = self.steps.iter().copied().flatten();
         TASKS
             + steps
-                .filter(|step| matches!(step, Step::StartAgain(_)))
+                .filter(|step| matches!(step, Step::StartAgain(_) | Step::StartAfterTheEnd(_)))
                 .count()
     }
 
@@ -188,19 +242,30 @@ impl<W: Way, const CPUS: usize, const TASKS: usize> Machine<W, CPUS, TASKS> {
         self.ended.load(Acquire) == self.lives()
     }
 
+    fn call_all(&self) {
+        for cpu in 0..CPUS {
+            self.call(cpu);
+        }
+    }
+
     /// The CPU has just switched to this task, and comes back when it is on its own stack again.
-    fn run(&self, here: &Here<'_, Explored, L, W, CPUS, TASKS>, mut task: usize) {
+    fn run(&self, here: &Here<'_, Explored, L, W, CPUS, TASKS>, mut task: usize, now: Time) {
         loop {
             // SAFETY: that nobody else runs the task is what is tried.
             let mut at = unsafe { self.registers[task].read() };
             // At the start once more than needed: then nobody was left.
             self.send(here.left());
             let next = loop {
-                let why = self.step(here, task, at);
-                at += 1;
-                match why.map(|why| here.next(why, 0)) {
-                    None | Some(Next::Same) => {}
-                    Some(next) => break next,
+                let then = self.step(here, task, at);
+                at += usize::from(!matches!(then, Then::Repeats));
+                let why = match then {
+                    Then::GoesOn => continue,
+                    Then::Leaves(why) => why,
+                    Then::Repeats => Why::Sleeps,
+                };
+                match here.next(why, now) {
+                    Next::Same => {}
+                    next => break next,
                 }
             };
             // SAFETY: as above.
@@ -212,25 +277,19 @@ impl<W: Way, const CPUS: usize, const TASKS: usize> Machine<W, CPUS, TASKS> {
         }
     }
 
-    /// Returns why the task leaves the CPU, if it does.
-    fn step(
-        &self,
-        here: &Here<'_, Explored, L, W, CPUS, TASKS>,
-        task: usize,
-        at: usize,
-    ) -> Option<Why> {
+    fn step(&self, here: &Here<'_, Explored, L, W, CPUS, TASKS>, task: usize, at: usize) -> Then {
+        let unless = |has_it: bool| if has_it { Then::GoesOn } else { Then::Repeats };
         assert_eq!(here.running(), Some(task), "the task that runs");
         let Some(step) = self.steps[task].get(at) else {
             if self.ended.fetch_add(1, AcqRel) + 1 == self.lives() {
-                for cpu in 0..CPUS {
-                    self.call(cpu);
-                }
+                self.call_all();
             }
-            return Some(Why::Ends);
+            return Then::Leaves(Why::Ends);
         };
         match *step {
-            Step::GiveUp => return Some(Why::GivesUp),
-            Step::Sleep => return Some(Why::Sleeps),
+            Step::GiveUp => return Then::Leaves(Why::GivesUp),
+            Step::Sleep => return Then::Leaves(Why::Sleeps),
+            Step::SleepUntil(time) => return Then::Leaves(Why::SleepsUntil(time)),
             Step::Wake(other) => self.send(here.wake(other)),
             // SAFETY: that the two come one after the other is what is tried.
             Step::Give => unsafe { self.given.write(1) },
@@ -240,10 +299,34 @@ impl<W: Way, const CPUS: usize, const TASKS: usize> Machine<W, CPUS, TASKS> {
                 while !here.claim(other) {
                     Explored::pause();
                 }
-                // SAFETY: that nobody uses the stack any more is what is tried.
-                unsafe { self.registers[other].write(0) };
-                self.send(here.start(other, 0));
+                self.start_over(here, other);
             }
+            Step::StartAfterTheEnd(other) => {
+                if !here.claim_at_the_end(other) {
+                    return Then::Repeats;
+                }
+                self.start_over(here, other);
+            }
+            Step::WaitForTheEnd(other) => {
+                if !here.claim_at_the_end(other) {
+                    return Then::Repeats;
+                }
+                here.give_back(other);
+            }
+            Step::Take(After::Free) => return unless(self.free.take(here)),
+            Step::Take(After::HandedOver) => return unless(self.handed.take(here)),
+            Step::GiveBack(After::Free) => self.send(self.free.give_back(here)),
+            Step::GiveBack(After::HandedOver) => self.send(self.handed.give_back(here)),
+            Step::LoopThenTake => {
+                while self.free.holder_runs(here) {
+                    Explored::pause();
+                }
+                return unless(self.free.take(here));
+            }
+            // SAFETY: that only one task at a time gets here is what is tried.
+            Step::Add => unsafe { self.added.write(self.added.read() + 1) },
+            Step::TakeOne => return unless(self.count.take(here)),
+            Step::GiveOne => self.send(self.count.give(here)),
             Step::Set => {
                 self.there.fetch_add(1, Relaxed);
             }
@@ -256,15 +339,22 @@ impl<W: Way, const CPUS: usize, const TASKS: usize> Machine<W, CPUS, TASKS> {
                     Explored::pause();
                 }
             }
-            Step::Wait(how) => return self.wait(here, how),
+            Step::Wait(how) if self.wait(here, how) => return Then::Leaves(Why::Sleeps),
+            Step::Wait(_) => {}
         }
-        None
+        Then::GoesOn
     }
 
-    fn wait(&self, here: &Here<'_, Explored, L, W, CPUS, TASKS>, how: How) -> Option<Why> {
+    fn start_over(&self, here: &Here<'_, Explored, L, W, CPUS, TASKS>, task: usize) {
+        // SAFETY: that nobody uses the stack any more is what is tried.
+        unsafe { self.registers[task].write(0) };
+        self.send(here.start(task, 0));
+    }
+
+    fn wait(&self, here: &Here<'_, Explored, L, W, CPUS, TASKS>, how: How) -> bool {
         // The lock of the list, or the wakeup, brings with it what was written before.
         let there = || self.there.load(Relaxed) != 0;
-        let sleeps = match how {
+        match how {
             How::Counted => !there(),
             How::NoteThenLook => {
                 self.waiters.enter(here);
@@ -278,8 +368,7 @@ impl<W: Way, const CPUS: usize, const TASKS: usize> Machine<W, CPUS, TASKS> {
                 }
                 waits
             }
-        };
-        sleeps.then_some(Why::Sleeps)
+        }
     }
 }
 
@@ -293,23 +382,40 @@ impl<W: Way, const CPUS: usize, const TASKS: usize> Case for Machine<W, CPUS, TA
         let here = unsafe { self.scheduler.here(me) };
         let mut halted = (1..=self.halted).contains(&me);
         if let Some(task) = self.begins.filter(|_| me == 0) {
-            self.run(&here, task);
+            self.run(&here, task, 0);
         }
+        let mut now = 0;
         loop {
             if mem::take(&mut halted) || here.about_to_halt() {
-                self.halt(&here, me);
+                if self.ends.is_some() && here.only_waits(CPUS) && !self.all_ended() {
+                    self.noticed.store(1, Release);
+                    self.call_all();
+                }
+                now = self.halt(&here, me, now);
                 // At the end everybody gets a message.
-                if self.all_ended() {
+                if self.all_ended() || self.ends.is_some() && self.noticed.load(Acquire) != 0 {
                     break;
                 }
             }
-            if let Next::Run(task) = here.next(Why::Idle, 0) {
-                self.run(&here, task);
+            if let Next::Run(task) = here.next(Why::Idle, now) {
+                self.run(&here, task, now);
             }
         }
     }
 
     fn end(&self, _said: &mut Vec<usize>) {
+        if let Some(ends) = self.ends {
+            assert_eq!(self.noticed.load(Relaxed), usize::from(!ends), "noticed");
+            if !ends {
+                return;
+            }
+        }
+        let steps = self.steps.iter().copied().flatten();
+        let adds = steps.filter(|step| matches!(step, Step::Add)).count();
+        if adds > 0 {
+            // SAFETY: all have ended.
+            assert_eq!(unsafe { self.added.read() }, adds, "nothing is lost");
+        }
         for (task, steps) in self.steps.iter().enumerate() {
             // SAFETY: all have ended.
             let at = unsafe { self.registers[task].read() };
