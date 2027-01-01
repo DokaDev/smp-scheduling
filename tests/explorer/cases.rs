@@ -356,6 +356,14 @@ impl Way for ShowsRunning {
 /// What tasks wait with.
 fn sleeping() -> Vec<Named> {
     const FREE: Steps = &[Take(Free), Add, GiveBack(Free)];
+    const FREE_TWICE: Steps = &[
+        Take(Free),
+        Add,
+        GiveBack(Free),
+        Take(Free),
+        Add,
+        GiveBack(Free),
+    ];
     const HANDED: Steps = &[Take(HandedOver), Add, GiveBack(HandedOver)];
     const HANDED_TWICE: Steps = &[
         Take(HandedOver),
@@ -383,6 +391,8 @@ fn sleeping() -> Vec<Named> {
     vec![
         tasks::<OneQueue, 2, 2>("free, 2 tasks", [FREE; 2]),
         tasks::<OneQueue, 2, 3>("free, 3 tasks", [FREE; 3]),
+        // One gives it back, and before it takes away the note that others wait, another one has it.
+        tasks::<OneQueue, 2, 2>("free, both take it twice", [FREE_TWICE; 2]),
         tasks::<OneQueue, 2, 2>(
             "free, gives up with it",
             [&[Take(Free), GiveUp, Add, GiveBack(Free)], FREE],
@@ -475,7 +485,7 @@ fn sleeping() -> Vec<Named> {
 }
 
 /// Each with more than 300,000 states.
-const LARGE: [(&str, &str); 22] = [
+const LARGE: [(&str, &str); 23] = [
     ("one-queue", "3 CPUs, each keeps its CPU"),
     ("passed-over", "3 CPUs, each keeps its CPU"),
     ("waited-for", "3 CPUs, each keeps its CPU"),
@@ -498,6 +508,7 @@ const LARGE: [(&str, &str); 22] = [
     ("waiters", "two wait, note, then look"),
     ("sleeping", "free, 3 tasks"),
     ("sleeping", "handed over, 3 tasks"),
+    ("sleeping", "handed over after one, 3 tasks"),
 ];
 
 pub fn parts() -> Vec<Part> {

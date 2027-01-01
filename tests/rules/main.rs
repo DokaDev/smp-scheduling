@@ -23,6 +23,7 @@ use random::Random;
 use smp_locks::memory::Real;
 use smp_locks::ticket::Ticket;
 use smp_scheduling::sleeping::{Count, SleepingLock, handed};
+use smp_scheduling::waiters::Waiters;
 use smp_scheduling::way::{
     Both, EVENS, EveningOut, Evens, Fixed, From, Halted, LockHeld, Many, OneQueue, PassedOver,
     Queues, Saved, TAKES, Takes, Taking, WaitedFor, Way, Which, Woken,
@@ -39,6 +40,9 @@ enum Wants {
     HandedAfterOne,
     One,
     End(usize),
+    /// To note in the list that it waits, and after that to look whether it has to.
+    Note,
+    Look,
 }
 
 struct Compared<W: Way, const CPUS: usize, const TASKS: usize> {
@@ -47,11 +51,13 @@ struct Compared<W: Way, const CPUS: usize, const TASKS: usize> {
     handed: Box<SleepingLock<Real, L, CPUS, { handed::ALWAYS }>>,
     after_one: Box<SleepingLock<Real, L, CPUS, { handed::AFTER_ONE }>>,
     count: Box<Count<Real, L, CPUS>>,
+    waiters: Box<Waiters<Real, L, CPUS>>,
     rules: Rules,
     free_by_rules: Thing,
     handed_by_rules: Thing,
     after_one_by_rules: Thing,
     count_by_rules: Thing,
+    waiters_by_rules: Thing,
     wants: [Option<Wants>; TASKS],
     /// A number that a task has claimed, and with which it has not started anything yet.
     claimed: [Option<usize>; TASKS],
@@ -75,11 +81,13 @@ impl<W: Way, const CPUS: usize, const TASKS: usize> Compared<W, CPUS, TASKS> {
             handed: Box::new(SleepingLock::NEW),
             after_one: Box::new(SleepingLock::NEW),
             count: Box::new(Count::NEW),
+            waiters: Box::new(Waiters::NEW),
             rules: Rules::new::<W>(CPUS, TASKS, turn),
             free_by_rules: Thing::default(),
             handed_by_rules: Thing::default(),
             after_one_by_rules: Thing::default(),
             count_by_rules: Thing::default(),
+            waiters_by_rules: Thing::default(),
             wants: [None; TASKS],
             claimed: [None; TASKS],
             random,
@@ -305,6 +313,27 @@ impl<W: Way, const CPUS: usize, const TASKS: usize> Compared<W, CPUS, TASKS> {
                 }
                 (here.claim_at_the_end(other), gets)
             }
+            Wants::Note => {
+                self.waiters.enter(here);
+                Rules::has_it_or_waits(&mut self.waiters_by_rules, task, false);
+                self.wants[task] = Some(Wants::Look);
+                return;
+            }
+            Wants::Look if self.random.one_in(2) => {
+                self.wants[task] = Some(Wants::Note);
+                return self.change(here, cpu, Why::Sleeps);
+            }
+            Wants::Look => {
+                let waits = &mut self.waiters_by_rules.waits;
+                let noted = waits.contains(&task);
+                waits.retain(|other| *other != task);
+                self.wants[task] = None;
+                if !self.same(cpu, "leaves the list", self.waiters.leave(here), noted) {
+                    // Its wakeup has come.
+                    self.change(here, cpu, Why::Sleeps);
+                }
+                return;
+            }
         };
         let has_it = self.same(cpu, &format!("task {task} asks, {wants:?}"), library, rules);
         self.wants[task] = (!has_it).then_some(wants);
@@ -313,6 +342,20 @@ impl<W: Way, const CPUS: usize, const TASKS: usize> Compared<W, CPUS, TASKS> {
         } else if let Wants::End(other) = wants {
             self.claimed[task] = Some(other);
             self.uses_number(here, cpu, task);
+        }
+    }
+
+    /// Those who have noted that they wait: the first, or all.
+    fn wake_noted(&mut self, here: &Here<'_, Real, L, W, CPUS, TASKS>, cpu: usize) {
+        let all = self.random.one_in(2);
+        let waits = &mut self.waiters_by_rules.waits;
+        let many = if all { waits.len() } else { waits.len().min(1) };
+        let woken: Vec<usize> = waits.drain(..many).collect();
+        let ready = woken.iter().map(|task| self.rules.wake(cpu, *task)).sum();
+        if all {
+            self.call(cpu, "wakes all", self.waiters.wake_all(here), ready);
+        } else {
+            self.call(cpu, "wakes the first", self.waiters.wake_first(here), ready);
         }
     }
 
@@ -389,7 +432,7 @@ impl<W: Way, const CPUS: usize, const TASKS: usize> Compared<W, CPUS, TASKS> {
         let has_one = holds(&self.free_by_rules)
             || holds(&self.handed_by_rules)
             || holds(&self.after_one_by_rules);
-        match self.random.below(17) {
+        match self.random.below(19) {
             0..3 => self.change(here, cpu, Why::GivesUp),
             3 => self.change(here, cpu, Why::Sleeps),
             4 => {
@@ -422,6 +465,8 @@ impl<W: Way, const CPUS: usize, const TASKS: usize> Compared<W, CPUS, TASKS> {
             16 if !has_one => self.ask(here, cpu, task, Wants::HandedAfterOne),
             13 if !has_one => self.ask(here, cpu, task, Wants::One),
             14 => self.give_one(here, cpu),
+            17 if !has_one => self.ask(here, cpu, task, Wants::Note),
+            18 => self.wake_noted(here, cpu),
             15 if !has_one => {
                 // Rather one that somebody has claimed: those are few.
                 let claimed = self.claimed.iter().flatten().copied().max();
