@@ -21,7 +21,7 @@ Not looked at: priorities and deadlines, saving power, CPUs that share a cache i
 ## Known before the start
 
 - From [smp-locks](https://github.com/DokaDev/smp-locks): with 8 CPUs that want one lock for short work, a turn takes 36 to 184 ns, depending on the lock. With a part for each CPU a counter was 51 times faster, one page at a time 31 times. Locks that keep the order take more than 100 times as long if there are 4 real CPUs for 8 and the work is short.
-- From there too: the clocks of two CPUs can differ by some hundred steps, once it was 23,200. Times that begin on one CPU and end on another need a comparison of the clocks.
+- From there too: the clocks of two CPUs can differ by some hundred steps, once it was 23,200. With KVM a host may set the clock of a CPU anew after each halt, so a comparison from before a halt says nothing about the time after it: [clocks.md](docs/clocks.md).
 - From [context-switching](https://github.com/DokaDev/context-switching), on one CPU: a task that gives up by a call costs 23 ns, a tick of the timer 33 to 36 µs until the next task runs. Three quarters of that are the way out of the virtual machine and back.
 - Turning interrupts on and halting are one step only if interrupts were off before and nothing stands between them.
 - With 1 MiB for each of 8 tasks that take turns on one CPU, a turn begins with up to 0.94 ms of loading the caches again.
