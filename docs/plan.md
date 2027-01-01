@@ -85,7 +85,7 @@ KVM, with nothing else running, 10 boots in two series. In each boot first what 
 | work that comes unevenly | many tasks of different length, started on one CPU. Time until all are done, against the best possible, for each way |
 | shares | 3 tasks on 2 CPUs, 9 on 8, after 0.1 and 1 s. Evening out every 4 turns, every 5, and after 2 to 6 by chance. In the simulation the last one is the most equal with every number of tasks, but there it costs nothing to move a task |
 | a task moves to another CPU | time for its next pass over 4 KiB to 4 MiB |
-| loop or sleep | work behind the lock from 0.1 µs to 1 ms, 2 to 32 tasks, one queue and own queues. Sleep at once, only loop, loop for as long as half a switch, one or two take and then sleep. Outside the lock nothing, or 4 times the work behind it. Turns in a second, wakeups for each turn, and the CPU time that the waiting takes |
-| fewer real CPUs than the machine has | the rows about waking, loop or sleep, and uneven work |
+| loop or sleep | work behind the lock from 0.1 µs to 1 ms, 2 to 32 tasks, one queue and own queues. Sleep at once, only loop, loop for as long as half a switch and then sleep, only one of those who wait loops and the others sleep. Given back in the three ways above. Outside the lock nothing, or 4 times the work behind it. Turns in a second, wakeups for each turn, and the CPU time that the waiting takes |
+| fewer real CPUs than the machine has | the rows about waking, loop or sleep, and uneven work, and the same with as many real ones |
 
 Messages between CPUs are sent in fixed numbers. CPUs that have nothing to do halt, except where looking in a loop is what is measured.
