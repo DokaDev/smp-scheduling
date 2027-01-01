@@ -291,13 +291,30 @@ ways! {
 const FROM_THE_START: &str = "3 CPUs from the start";
 const ONE_WAKES_THE_NEXT: &str = "3 CPUs, one wakes the next";
 const NEXT: [Steps; 3] = [&[Sleep], &[Sleep, Wake(0)], &[Wake(1), GiveUp]];
+const NEXT_AND_ENDS: [Steps; 3] = [&[Sleep], &[Sleep, Wake(0)], &[Wake(1)]];
 
-/// Too many orders with these ways.
-fn by_chance<W: Way>(runs: usize) -> Named {
+/// For the cases with too many orders for 2 GiB.
+const BY_CHANCE: Extent = Extent::Chance(5_000);
+
+fn next_by_chance<W: Way>() -> Named {
     Named {
-        extent: Extent::Chance(runs),
-        ..tasks::<W, 3, 2>("3 CPUs from the start, by chance", [&[Sleep], &[Wake(0)]])
+        extent: BY_CHANCE,
+        ..begun::<W, 3, 3>("3 CPUs, one wakes the next, by chance", NEXT, 2)
     }
+}
+
+/// Smaller ones for a search of all orders. In both a CPU takes a task from the queue of another one while
+/// that task is still being woken. Who wakes it, who takes it and whose queue it is are never three CPUs in
+/// the first one. In the second one they can be, unless a task goes into the queue of the CPU that wakes it:
+/// there one CPU has not halted yet. Whether that comes up in the large one is not known, the search for it
+/// needs more than 2 GiB too.
+fn next_smaller<W: Way>() -> [Named; 2] {
+    [
+        begun::<W, 3, 3>("3 CPUs, one wakes the next, one ends", NEXT_AND_ENDS, 2).long(),
+        begun::<W, 3, 3>("3 CPUs, one wakes the next, one looks", NEXT_AND_ENDS, 1)
+            .only_x86()
+            .long(),
+    ]
 }
 
 /// The same with a fence on each side. The search by the rules of the language keeps every fence, so only
@@ -317,14 +334,12 @@ fn shared_with_fences<W: Way>() -> Vec<Named> {
     cases.into_iter().map(only_x86).collect()
 }
 
-/// With evening out. More CPUs and tasks than these have more plain words than the search can hold.
+/// With evening out. Of the cases with 3 CPUs only those in `three`: how far the others get is not known.
 ///
 /// On x86 only: a CPU that has halted looks at the queues of the others whenever its timer comes. By the
 /// rules of the language it can find the old lengths each time, for ever.
-fn evening_out<W: Way, const TASKS: usize>() -> Vec<Named> {
-    let fits = |case: &Named| {
-        case.name.starts_with("2 CPUs") && (TASKS > 2 || !case.name.starts_with("2 CPUs, 3"))
-    };
+fn evening_out<W: Way>(three: &[&str]) -> Vec<Named> {
+    let fits = |case: &Named| case.name.starts_with("2 CPUs") || three.contains(&case.name);
     let still = named("2 CPUs, no CPU to spare, time stands still", || {
         let steps: [Steps; 2] = [&[Wake(1), LoopUntil(1)], &[Sleep, Set]];
         Box::new(Machine::<W, 2, 2>::started(steps, |task| task).still())
@@ -545,7 +560,7 @@ fn sleeping() -> Vec<Named> {
 }
 
 /// Each with more than 300,000 states.
-const LARGE: [(&str, &str); 26] = [
+const LARGE: [(&str, &str); 29] = [
     ("one-queue", "3 CPUs, each keeps its CPU"),
     ("passed-over", "3 CPUs, each keeps its CPU"),
     ("waited-for", "3 CPUs, each keeps its CPU"),
@@ -559,12 +574,15 @@ const LARGE: [(&str, &str); 26] = [
     ("taking-half", "3 CPUs, begun, no CPU to spare"),
     ("taking-newest", "3 CPUs, begun, no CPU to spare"),
     ("taking-where-woken", "3 CPUs, begun, no CPU to spare"),
+    ("evening-out", "2 CPUs, 3 give up"),
+    ("evening-out", "3 CPUs, begun, no CPU to spare"),
     ("evening-out-to-halted", "2 CPUs, 3 give up"),
     ("evening-out-to-halted", "2 CPUs, there and back"),
     ("evening-out-to-halted", "2 CPUs, there and back, spread"),
     ("both", "2 CPUs, 3 give up"),
     ("both", "2 CPUs, there and back"),
     ("both", "2 CPUs, there and back, spread"),
+    ("both", "3 CPUs, each keeps its CPU"),
     ("waiters", "behind a lock"),
     ("waiters", "behind a lock, handed over after one"),
     ("waiters", "two wait, note, then look"),
@@ -585,21 +603,27 @@ pub fn parts() -> Vec<Part> {
         "2 CPUs, no CPU to spare, spread",
         NO_CPU_TO_SPARE,
     ));
+    let too_large = |case: &Named| case.name != ONE_WAKES_THE_NEXT;
     let mut half = shared_with_fences::<TakingHalf>();
+    half.retain(too_large);
+    half.push(next_by_chance::<TakingHalf>());
+    half.extend(next_smaller::<TakingHalf>());
     half.push(tasks::<TakingHalf, 2, 3>("2 CPUs, takes two", [&[], &[], &[]]).only_x86());
     let mut taking = shared_with_fences::<Taking>();
-    taking.push(by_chance::<Taking>(10_000));
-    let too_large = |case: &Named| case.name != ONE_WAKES_THE_NEXT;
-    // Needs more than 2 GiB.
+    taking.retain(too_large);
+    taking.push(next_by_chance::<Taking>());
+    taking.extend(next_smaller::<Taking>());
+    taking.push(Named {
+        extent: BY_CHANCE,
+        ..tasks::<Taking, 3, 2>("3 CPUs from the start, by chance", [&[Sleep], &[Wake(0)]])
+    });
     let mut one_word = shared_with_fences::<TakingOneWord>();
     one_word.retain(too_large);
-    one_word.push(Named {
-        extent: Extent::Chance(10_000),
-        ..begun::<TakingOneWord, 3, 3>("3 CPUs, one wakes the next, by chance", NEXT, 2)
-    });
-    // Has more plain words than the search can hold.
+    one_word.push(next_by_chance::<TakingOneWord>());
+    one_word.extend(next_smaller::<TakingOneWord>().map(Named::only_x86));
     let mut where_woken = shared_with_fences::<TakingWhereWoken>();
     where_woken.retain(too_large);
+    where_woken.extend(next_smaller::<TakingWhereWoken>());
     vec![
         part("one-queue", one_queue),
         part("passed-over", shared::<PassedOver>()),
@@ -619,12 +643,22 @@ pub fn parts() -> Vec<Part> {
         part("taking-one-word", one_word),
         part("taking-where-woken", where_woken),
         part("taking-to-halted", shared_with_fences::<TakingToHalted>()),
-        part("evening-out", evening_out::<EveningOut, 2>()),
+        part(
+            "evening-out",
+            evening_out::<EveningOut>(&["3 CPUs, begun, no CPU to spare"]),
+        ),
         part(
             "evening-out-to-halted",
-            evening_out::<EveningOutToHalted, 3>(),
+            evening_out::<EveningOutToHalted>(&[]),
         ),
-        part("both", evening_out::<Both, 3>()),
+        part(
+            "both",
+            evening_out::<Both>(&[
+                "3 CPUs, one wakes",
+                "3 CPUs, begun, no CPU to spare",
+                "3 CPUs, each keeps its CPU",
+            ]),
+        ),
         Part {
             source: "src/sleeping.rs",
             ..part("sleeping", sleeping())
