@@ -11,7 +11,7 @@ use smp_locks::Lock;
 use smp_locks::memory::{Memory, Plain, Word};
 
 use crate::list::List;
-use crate::way::{Saved, Way};
+use crate::way::{Noted, Saved, Way};
 use crate::{Calls, Next, Time, Timer, Why};
 
 /// In place of the number of a task, + 1.
@@ -23,21 +23,25 @@ const ASLEEP: usize = usize::MAX;
 const FREE: usize = 0;
 const USED: usize = 1;
 
-/// What `left` does with the task.
-const PUT_BACK: usize = 0;
-const PUT_TO_SLEEP: usize = 1;
-const SET_FREE: usize = 2;
+/// What `left` does with a task. In `Cpu::leaves` it stands below the number.
+const PUT_BACK: usize = 1;
+const PUT_TO_SLEEP: usize = 2;
+const SET_FREE: usize = 3;
+const KINDS: usize = 4;
 
 #[repr(align(128))]
-struct Apart<T>(T);
+pub(crate) struct Apart<T>(pub T);
 
 #[repr(align(128))]
 struct Task<M: Memory> {
     /// Those that have come and were not used yet, or `ASLEEP`.
     wakeups: M::Word,
     used: M::Word,
-    /// The one behind it in a list.
+    /// The one behind it in the queue.
     next: M::Plain,
+    /// The one behind it in a list of those who wait. Another link: a task that has noted there that it
+    /// is about to sleep can still be cut off.
+    waits: M::Plain,
     /// Of those that sleep until a time: the time, and who is next on that CPU.
     until: M::Plain,
     later: M::Plain,
@@ -51,9 +55,8 @@ struct Cpu<M: Memory> {
     running: M::Plain,
     /// When its turn began.
     began: M::Plain,
-    /// The one that `left` is about, and what becomes of it.
+    /// The task that `left` is about, times `KINDS`, and what becomes of it. Or 0.
     leaves: M::Plain,
-    then: M::Plain,
     /// What `left` returns beside its own.
     calls: M::Plain,
     /// First of those that sleep until a time, the earliest first.
@@ -97,7 +100,6 @@ impl<M: Memory, L: Lock<M>, W: Way, const CPUS: usize, const TASKS: usize>
                     running: M::Plain::ZERO,
                     began: M::Plain::ZERO,
                     leaves: M::Plain::ZERO,
-                    then: M::Plain::ZERO,
                     calls: M::Plain::ZERO,
                     sleepers: M::Plain::ZERO,
                 }
@@ -107,6 +109,7 @@ impl<M: Memory, L: Lock<M>, W: Way, const CPUS: usize, const TASKS: usize>
                     wakeups: M::Word::ZERO,
                     used: M::Word::ZERO,
                     next: M::Plain::ZERO,
+                    waits: M::Plain::ZERO,
                     until: M::Plain::ZERO,
                     later: M::Plain::ZERO,
                     last: M::Plain::ZERO,
@@ -127,7 +130,8 @@ impl<M: Memory, L: Lock<M>, W: Way, const CPUS: usize, const TASKS: usize>
     /// # Safety
     /// The caller runs on this CPU, with interrupts off for as long as it uses what it gets, and uses
     /// one at a time. After `next` has returned something else than `Same`, `left` is the next call on
-    /// this CPU. The scheduler stays where it is from the first call on.
+    /// this CPU. The scheduler, and every list and lock that is used with it, stays where it is from the
+    /// first call on.
     #[inline(always)]
     pub unsafe fn here(&self, cpu: usize) -> Here<'_, M, L, W, CPUS, TASKS> {
         Here {
@@ -175,13 +179,8 @@ impl<M: Memory, L: Lock<M>, W: Way, const CPUS: usize, const TASKS: usize>
     pub fn next(&self, why: Why, now: Time) -> Next {
         let me = self.me();
         let old = self.running();
-        let then = match why {
-            Why::GivesUp => PUT_BACK,
-            Why::Sleeps | Why::SleepsUntil(_) => PUT_TO_SLEEP,
-            Why::Ends => SET_FREE,
-            Why::Idle => NOBODY,
-        };
-        if then == PUT_TO_SLEEP && old.is_some_and(|task| self.uses_wakeup(task)) {
+        let sleeps = matches!(why, Why::Sleeps | Why::SleepsUntil(_));
+        if sleeps && old.is_some_and(|task| self.uses_wakeup(task)) {
             return Next::Same;
         }
         let next = self.take();
@@ -202,12 +201,14 @@ impl<M: Memory, L: Lock<M>, W: Way, const CPUS: usize, const TASKS: usize>
             }
         }
         if let Some(task) = old {
+            let then = match why {
+                Why::Ends => SET_FREE,
+                _ if sleeps => PUT_TO_SLEEP,
+                _ => PUT_BACK,
+            };
             match W::SAVED {
                 // SAFETY: as above.
-                Saved::PutBackByLeft => unsafe {
-                    me.leaves.write(task + 1);
-                    me.then.write(then);
-                },
+                Saved::PutBackByLeft => unsafe { me.leaves.write(task * KINDS + then) },
                 Saved::NotLookedAt => {
                     let Calls(calls) = self.leave(task, then);
                     // SAFETY: as above.
@@ -222,15 +223,15 @@ impl<M: Memory, L: Lock<M>, W: Way, const CPUS: usize, const TASKS: usize>
     pub fn left(&self) -> Calls {
         let me = self.me();
         // SAFETY: only this CPU uses what belongs to it.
-        let (leaves, then, calls) = unsafe {
-            let before = (me.leaves.read(), me.then.read(), me.calls.read());
-            me.leaves.write(NOBODY);
+        let (leaves, calls) = unsafe {
+            let before = (me.leaves.read(), me.calls.read());
+            me.leaves.write(0);
             me.calls.write(0);
             before
         };
-        match leaves.checked_sub(1) {
-            Some(task) => self.leave(task, then).and(Calls(calls)),
-            None => Calls(calls),
+        match leaves {
+            0 => Calls(calls),
+            _ => self.leave(leaves / KINDS, leaves % KINDS),
         }
     }
 
@@ -248,16 +249,28 @@ impl<M: Memory, L: Lock<M>, W: Way, const CPUS: usize, const TASKS: usize>
     /// The last look before the CPU halts. If it is true, no task was ready, and who puts one into the
     /// queue from now on calls this CPU or another one that has halted.
     pub fn about_to_halt(&self) -> bool {
-        self.locked(|queue| {
-            // SAFETY: behind the lock.
-            unsafe {
-                let empty = queue.tasks.is_empty();
+        // SAFETY: called behind the lock, like the other one.
+        let look = |queue: &Queue<M, L, CPUS>| unsafe { queue.tasks.is_empty() };
+        // SAFETY: as above.
+        let note = |queue: &Queue<M, L, CPUS>| unsafe {
+            queue.halted.write(queue.halted.read() | self.bit());
+        };
+        match W::NOTED {
+            Noted::BeforeLastLook => self.locked(|queue| {
+                let empty = look(queue);
                 if empty {
-                    queue.halted.write(queue.halted.read() | self.bit());
+                    note(queue);
+                }
+                empty
+            }),
+            Noted::AfterLastLook => {
+                let empty = self.locked(look);
+                if empty {
+                    self.locked(note);
                 }
                 empty
             }
-        })
+        }
     }
 
     /// The timer has to come at this time at the latest.
@@ -300,6 +313,15 @@ impl<M: Memory, L: Lock<M>, W: Way, const CPUS: usize, const TASKS: usize>
             calls,
             over: self.running().is_some() && self.turn_ends(began) <= now,
         }
+    }
+
+    pub(crate) fn cpu(&self) -> usize {
+        self.cpu
+    }
+
+    /// The link of a task for lists of those who wait.
+    pub(crate) fn waits(&self, task: usize) -> &M::Plain {
+        &self.all.tasks[task].waits
     }
 
     fn me(&self) -> &Cpu<M> {

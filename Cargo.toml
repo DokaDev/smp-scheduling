@@ -16,3 +16,15 @@ undocumented_unsafe_blocks = "warn"
 # The tests go through millions of orders of steps. Overflow checks stay on.
 [profile.dev]
 opt-level = 3
+
+# Has its own main: named cases, and what takes longer only by its name.
+[[test]]
+name = "explorer"
+path = "tests/explorer/main.rs"
+harness = false
+
+# Prints a table.
+[[test]]
+name = "costs"
+path = "tests/costs.rs"
+harness = false

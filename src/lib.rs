@@ -19,6 +19,7 @@
 
 mod list;
 pub mod scheduler;
+pub mod waiters;
 pub mod way;
 
 pub use scheduler::{Here, Scheduler};

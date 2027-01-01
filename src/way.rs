@@ -12,8 +12,18 @@ pub enum Saved {
     NotLookedAt,
 }
 
+/// When a CPU that is about to halt notes that it has nothing to do.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Noted {
+    /// Before the last look at the queue, or in one step with it.
+    BeforeLastLook,
+    /// After it. To see it go wrong.
+    AfterLastLook,
+}
+
 pub trait Way: 'static {
     const SAVED: Saved = Saved::PutBackByLeft;
+    const NOTED: Noted = Noted::BeforeLastLook;
 }
 
 /// All ready tasks in one queue, behind one lock.
@@ -21,9 +31,16 @@ pub struct OneQueue;
 
 impl Way for OneQueue {}
 
-/// For a try that has to go wrong.
+/// For a try that has to go wrong: two CPUs on one stack.
 pub struct NothingWaitsForLeft;
 
 impl Way for NothingWaitsForLeft {
     const SAVED: Saved = Saved::NotLookedAt;
+}
+
+/// For a try that has to go wrong: a CPU halts while a task is ready.
+pub struct NotesTooLate;
+
+impl Way for NotesTooLate {
+    const NOTED: Noted = Noted::AfterLastLook;
 }

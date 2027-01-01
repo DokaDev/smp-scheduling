@@ -56,4 +56,36 @@ impl<M: Memory> List<M> {
             Some(first)
         }
     }
+
+    /// Whether the task was in it.
+    ///
+    /// # Safety
+    /// As above.
+    pub unsafe fn remove<'a>(&self, link: impl Fn(usize) -> &'a M::Plain, task: usize) -> bool
+    where
+        M::Plain: 'a,
+    {
+        // SAFETY: the caller sees to it.
+        unsafe {
+            let mut before = NOBODY;
+            let mut at = self.first.read();
+            while at != NOBODY && at != task + 1 {
+                before = at;
+                at = link(at - 1).read();
+            }
+            if at == NOBODY {
+                return false;
+            }
+            let behind = link(task).read();
+            if before == NOBODY {
+                self.first.write(behind);
+            } else {
+                link(before - 1).write(behind);
+            }
+            if behind == NOBODY {
+                self.last.write(before);
+            }
+            true
+        }
+    }
 }
