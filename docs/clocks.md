@@ -118,7 +118,7 @@ With KVM on an AMD CPU, 2027-01-01. The kernel runs in a virtual machine, and th
 
 In the first case another one was ahead by 0.3 us itself, and still was after that.
 
-- That is what follows from the steps above for a lead. Four cases in one boot, and why it came about was not seen. A halt shorter than the lead was not tried: it should take away only a part.
+- That is what follows from the steps above for a lead. Four cases in one boot, and why it came about was not seen. Only halts longer than the lead were tried. So this does not tell whether the lead gets smaller by the time away, or is gone after each halt.
 - A clock that seems to be behind the first one can also mean that the first one is ahead. Only a comparison with the others tells which.
 
 **One clock against the timer of the same CPU.** Four boots, windows of 1 ms. Three of them did not get further than these windows, because of a mistake in the other part of the test. One reading of both mostly takes 7 to 14 us here, once it was 65, so differences much below 1 % cannot be told.
