@@ -73,6 +73,7 @@ KVM, with nothing else running, several boots.
 | What | How |
 |---|---|
 | a task gives up | with 1, 2, 4 and 8 CPUs, one queue and own queues |
+| when the one queue becomes the limit | work of 0.5 µs to 1 ms between two turns, one queue against own queues with taking, 2, 4 and 8 CPUs. Next to what was [calculated](papers.md#one-queue-or-one-for-each-cpu): an access longer than 1/15 of the work with 8 CPUs, earlier with turns |
 | a task wakes another one | from the call until the other one runs: on the same CPU, on one that has halted for 50 µs and for 5 ms, on one that looks in a loop, on one that is busy |
 | a message to another CPU | what the sender pays, and when it arrives |
 | work that comes unevenly | many tasks of different length, started on one CPU. Time until all are done, against the best possible, for each way |
