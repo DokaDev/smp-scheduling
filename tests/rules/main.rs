@@ -171,6 +171,9 @@ impl<W: Way, const CPUS: usize, const TASKS: usize> Compared<W, CPUS, TASKS> {
         let next = here.next(why, self.now);
         let rules = self.rules.next(cpu, why, self.now);
         let next = self.same(cpu, &format!("next, {why:?}"), next, rules);
+        let evens_at = here.evens_at();
+        let allowed = self.rules.evens_at(cpu, evens_at);
+        self.same(cpu, "compares again", evens_at, allowed);
         // The other forms let nobody else in before that.
         if next != Next::Same && !matches!(W::SAVED, Saved::PutBackByLeft) {
             self.leave(here, cpu);

@@ -35,9 +35,8 @@ pub struct Cpu {
     pub noted: bool,
     began: Time,
     compared: Time,
-    /// Turns from then until it compares again, and the state of the generator for that.
+    /// Turns from then until it compares again. 0: the library has not said yet what it has drawn.
     distance: usize,
-    chance: u64,
     /// It is on another stack, and `left` has to come first.
     pub switched: bool,
     /// How often it has noted that.
@@ -100,7 +99,6 @@ impl Rules {
             began: 0,
             compared: 0,
             distance: W::EVENS.map_or(0, |evens| evens.every),
-            chance: 0,
             sleepers: Vec::new(),
         };
         let task = Task {
@@ -205,7 +203,7 @@ impl Rules {
         {
             self.cpus[cpu].compared = now;
             if evens.around > 0 {
-                self.cpus[cpu].distance = self.draw(cpu, evens);
+                self.cpus[cpu].distance = 0;
             }
             self.even_out(cpu, why, evens);
         }
@@ -229,20 +227,6 @@ impl Rules {
             }
         }
         (!self.queues[own].is_empty()).then(|| self.queues[own].remove(0))
-    }
-
-    /// From `every - around` to `every + around`. Xorshift with a product at the end, each CPU has its own.
-    fn draw(&mut self, cpu: usize, evens: Evens) -> usize {
-        const FACTOR: u64 = 0x2545_f491_4f6c_dd1d;
-        let state = &mut self.cpus[cpu].chance;
-        if *state == 0 {
-            *state = FACTOR.wrapping_mul(cpu as u64 + 1);
-        }
-        *state ^= *state >> 12;
-        *state ^= *state << 25;
-        *state ^= *state >> 27;
-        let drawn = state.wrapping_mul(FACTOR) >> 32;
-        evens.every - evens.around + drawn as usize % (2 * evens.around + 1)
     }
 
     /// Each of the others is taken to run one task more than lie in its queue.
@@ -406,6 +390,21 @@ impl Rules {
             return Ok(());
         }
         Err(format!("CPU {cpu} stays halted, and a task is ready"))
+    }
+
+    /// After `next`. What is drawn by chance the library says, and only what is allowed is taken over.
+    pub fn evens_at(&mut self, cpu: usize, library: Option<Time>) -> Option<Time> {
+        let evens = self.evens?;
+        let of = &mut self.cpus[cpu];
+        if of.distance == 0 {
+            // Without a length of the turn all are the same.
+            let turns = library?
+                .saturating_sub(of.compared)
+                .checked_div(self.turn)
+                .unwrap_or(evens.every);
+            of.distance = turns.clamp(evens.every - evens.around, evens.every + evens.around);
+        }
+        Some(of.compared + of.distance * self.turn)
     }
 
     pub fn due(&self, cpu: usize) -> Option<Time> {

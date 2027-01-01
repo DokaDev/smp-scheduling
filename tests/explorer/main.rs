@@ -3,8 +3,8 @@
 //! are those of smp-locks, the cases are here.
 //!
 //! Without arguments all that takes seconds. `list` names everything, a name or its beginning runs
-//! that alone, and what takes long only its whole name. `long` runs all that takes long. `replay <case> <memory> <moves> [<place>
-//! <order>]` shows one order of steps, as a failure prints it.
+//! that alone, and what takes long only its whole name. `long` runs all that takes long. `replay <case>
+//! <memory> <moves> [<place> <order>]` shows one order of steps, as a failure prints it.
 
 #[path = "../../smp-locks/tests/explorer/axioms.rs"]
 mod axioms;

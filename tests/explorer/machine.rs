@@ -62,6 +62,10 @@ pub enum Step {
     GiveNumberBack(usize),
     Take(After),
     GiveBack(After),
+    /// Asks for the lock once. If somebody has it, it sleeps until it is woken, and does not ask again.
+    TakeOnce(After),
+    /// Notes in the list that it waits, and does not look.
+    Note,
     /// Looks in a loop as long as the holder runs, then `Take(Free)`.
     LoopThenTake,
     /// Adds 1 to a plain word, a read and a write.
@@ -341,14 +345,18 @@ impl<W: Way, const CPUS: usize, const TASKS: usize> Machine<W, CPUS, TASKS> {
                 }
             }
             Step::GiveNumberBack(other) => self.send(here.give_back(other)),
-            Step::Take(After::Free) => return unless(self.free.take(here)),
-            Step::Take(After::HandedOver) => return unless(self.handed.take(here)),
-            Step::Take(After::HandedOverAfterOne) => return unless(self.after_one.take(here)),
+            Step::Take(after) => return unless(self.take(here, after)),
             Step::GiveBack(After::Free) => self.send(self.free.give_back(here)),
             Step::GiveBack(After::HandedOver) => self.send(self.handed.give_back(here)),
             Step::GiveBack(After::HandedOverAfterOne) => {
                 self.send(self.after_one.give_back(here));
             }
+            Step::TakeOnce(after) => {
+                if !self.take(here, after) {
+                    return Then::Leaves(Why::Sleeps);
+                }
+            }
+            Step::Note => self.waiters.enter(here),
             Step::LoopThenTake => {
                 while self.free.holder_runs(here) {
                     Explored::pause();
@@ -375,6 +383,14 @@ impl<W: Way, const CPUS: usize, const TASKS: usize> Machine<W, CPUS, TASKS> {
             Step::Wait(_) => {}
         }
         Then::GoesOn
+    }
+
+    fn take(&self, here: &Here<'_, Explored, L, W, CPUS, TASKS>, after: After) -> bool {
+        match after {
+            After::Free => self.free.take(here),
+            After::HandedOver => self.handed.take(here),
+            After::HandedOverAfterOne => self.after_one.take(here),
+        }
     }
 
     fn start_over(&self, here: &Here<'_, Explored, L, W, CPUS, TASKS>, task: usize) {

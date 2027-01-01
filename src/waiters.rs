@@ -24,6 +24,18 @@ const COMES_FIRST: usize = 1;
 const WAITS: usize = 2;
 const WAITS_AGAIN: usize = WAITS + COMES_FIRST;
 
+/// For a task that ends. Otherwise the next one with this number has the note.
+pub(crate) fn waits_for_nothing(task: usize, noted: usize) {
+    assert!(
+        noted < WAITS,
+        "task {task} ends and is still in a list of those who wait"
+    );
+    assert!(
+        noted == NOTHING,
+        "task {task} ends, and has not asked again for the lock for which it was woken"
+    );
+}
+
 #[repr(align(128))]
 pub struct Waiters<M: Memory, L: Lock<M>, const CPUS: usize> {
     lock: L,
@@ -38,7 +50,9 @@ impl<M: Memory, L: Lock<M>, const CPUS: usize> Waiters<M, L, CPUS> {
         places: [const { Apart(L::NEW_PLACE) }; CPUS],
     };
 
-    /// The running task waits. It has to look again, and then either `leave` or sleep.
+    /// The running task waits. It has to look again, and then either `leave` or sleep. A task waits in one
+    /// list at a time: until it has left this one, or was woken and has slept, it takes no `SleepingLock`
+    /// and no `Count`, also not to look again.
     pub fn enter<W: Way, const TASKS: usize>(&self, here: &Here<'_, M, L, W, CPUS, TASKS>) {
         let waits = self.enter_unless(here, || false);
         debug_assert!(waits);
@@ -159,8 +173,15 @@ impl<M: Memory, L: Lock<M>, const CPUS: usize> Waiters<M, L, CPUS> {
 
     /// The running task is in no list, and does not come back.
     pub(crate) fn forget<W: Way, const TASKS: usize>(&self, here: &Here<'_, M, L, W, CPUS, TASKS>) {
-        // SAFETY: others write this only while the task is in a list.
-        unsafe { here.note(here.running().expect("a task waited"), NOTHING) };
+        let task = here.running().expect("a task waited");
+        // SAFETY: others write this only while the task is in a list, and then it is not allowed to be here.
+        unsafe {
+            assert!(
+                here.noted(task) < WAITS,
+                "task {task} takes a lock while it waits in another list"
+            );
+            here.note(task, NOTHING);
+        }
     }
 
     fn locked<R>(&self, cpu: usize, work: impl FnOnce(&List<M>) -> R) -> R {

@@ -16,15 +16,16 @@ use crate::{Calls, Here};
 /// In `SleepingLock::holder`, below the number. Always there while somebody is in the list.
 const SOMEBODY_WAITS: usize = 1;
 
-/// When a lock is handed over to the one that has waited longest. Then it belongs to that one before it
-/// runs. Otherwise the lock is free when it is given back, and whoever comes first gets it. That is often
-/// not the one that was woken.
+/// When a lock is handed over to the first one that waits. Then it belongs to that one before it runs.
+/// Otherwise the lock is free when it is given back, and whoever comes first gets it. That is often not the
+/// one that was woken.
 pub mod handed {
     /// Who was woken and did not get it waits again behind all others.
     pub const NEVER: u8 = 0;
     pub const ALWAYS: u8 = 1;
     /// To one that was woken once and did not get it. That one waits again before all others. So nobody
-    /// is woken more than twice for it.
+    /// is woken more than twice for it. If several were woken in vain they get it in the opposite order:
+    /// all tasks but two can come before one of them, each once.
     pub const AFTER_ONE: u8 = 2;
 }
 
@@ -53,7 +54,7 @@ impl<M: Memory, L: Lock<M>, const CPUS: usize, const HANDED: u8> SleepingLock<M,
         }
     }
 
-    /// Without waiting.
+    /// Without waiting. Also `false` if nobody has it, but others wait for it.
     pub fn try_take<W: Way, const TASKS: usize>(
         &self,
         here: &Here<'_, M, L, W, CPUS, TASKS>,

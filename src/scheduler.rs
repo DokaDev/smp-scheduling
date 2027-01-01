@@ -11,6 +11,7 @@ use smp_locks::Lock;
 use smp_locks::memory::{Memory, Plain, Word};
 
 use crate::list::{Links, List};
+use crate::waiters::waits_for_nothing;
 use crate::way::{Evens, From, Halted, Held, Many, Noted, Queues, Saved, Takes, Way, Which, Woken};
 use crate::{Calls, Next, Place, Time, Timer, Why};
 
@@ -321,6 +322,8 @@ impl<M: Memory, L: Lock<M>, W: Way, const CPUS: usize, const TASKS: usize>
         if let (Why::Ends, Some(task)) = (why, old) {
             // Otherwise it is the next task with this number that gets into trouble.
             self.is_in_no_list_of_times(task, Relaxed);
+            // SAFETY: others write it only while the task is in a list, and then it is not allowed to end.
+            waits_for_nothing(task, unsafe { self.noted(task) });
         }
         let then = match why {
             Why::Ends => SET_FREE,
@@ -616,8 +619,8 @@ impl<M: Memory, L: Lock<M>, W: Way, const CPUS: usize, const TASKS: usize>
         time.saturating_add(turn.saturating_mul(turns))
     }
 
-    /// When this CPU compares its queue with the others again.
-    fn evens_at(&self) -> Option<Time> {
+    /// When this CPU compares its queue with the others again. For a report and for tests.
+    pub fn evens_at(&self) -> Option<Time> {
         let evens = W::EVENS?;
         // SAFETY: only this CPU uses it.
         let evened = unsafe { self.me().evened.read() };
@@ -639,12 +642,13 @@ impl<M: Memory, L: Lock<M>, W: Way, const CPUS: usize, const TASKS: usize>
     }
 
     /// The next state of the generator of this CPU, a xorshift. Each CPU begins with another one.
-    fn draw(&self) {
+    fn draw(&self, now: Time) {
         let chance = &self.me().chance;
         // SAFETY: only this CPU uses it.
         unsafe {
             let mut state = match chance.read() {
-                0 => (self.cpu + 1).wrapping_mul(MIXES),
+                // Not the same for two CPUs, and not the same after each start of the machine.
+                0 => (self.cpu + 1).wrapping_mul(MIXES) ^ now,
                 state => state,
             };
             state ^= state >> 12;
@@ -699,7 +703,7 @@ impl<M: Memory, L: Lock<M>, W: Way, const CPUS: usize, const TASKS: usize>
             // SAFETY: only this CPU uses it.
             unsafe { self.me().evened.write(now) };
             if evens.around > 0 {
-                self.draw();
+                self.draw(now);
             }
             let first = self.even_out(evens, why);
             if first.is_some() {

@@ -11,9 +11,9 @@ use crate::flows::Case;
 use crate::machine::After::{Free, HandedOver, HandedOverAfterOne};
 use crate::machine::How::{AtOnce, Counted, LookThenNote, NoteThenLook};
 use crate::machine::Step::{
-    Add, Claim, Get, Give, GiveBack, GiveNumberBack, GiveOne, GiveUp, LoopThenTake, LoopUntil, Set,
-    SetAndWakeAll, Sleep, SleepUntil, StartAfterTheEnd, StartAgain, Take, TakeOne, Wait,
-    WaitForTheEnd, Wake,
+    Add, Claim, Get, Give, GiveBack, GiveNumberBack, GiveOne, GiveUp, LoopThenTake, LoopUntil,
+    Note, Set, SetAndWakeAll, Sleep, SleepUntil, StartAfterTheEnd, StartAgain, Take, TakeOnce,
+    TakeOne, Wait, WaitForTheEnd, Wake,
 };
 use crate::machine::{Machine, Steps};
 
@@ -389,6 +389,17 @@ fn sleeping() -> Vec<Named> {
         Add,
         GiveBack(HandedOverAfterOne),
     ];
+    const AFTER_ONE_3_TIMES: Steps = &[
+        Take(HandedOverAfterOne),
+        Add,
+        GiveBack(HandedOverAfterOne),
+        Take(HandedOverAfterOne),
+        Add,
+        GiveBack(HandedOverAfterOne),
+        Take(HandedOverAfterOne),
+        Add,
+        GiveBack(HandedOverAfterOne),
+    ];
     const LOOPS: Steps = &[LoopThenTake, Add, GiveBack(Free)];
     let watched = |name, steps, ends| {
         named(name, move || {
@@ -416,6 +427,11 @@ fn sleeping() -> Vec<Named> {
         ),
         tasks::<OneQueue, 2, 2>("handed over after one, 2 tasks", [AFTER_ONE; 2]),
         tasks::<OneQueue, 2, 3>("handed over after one, 3 tasks", [AFTER_ONE; 3]),
+        tasks::<OneQueue, 2, 3>(
+            "handed over after one, two woken in vain",
+            [AFTER_ONE_3_TIMES, AFTER_ONE, AFTER_ONE],
+        )
+        .only_x86(),
         tasks::<OneQueue, 2, 2>(
             "handed over after one, one takes it twice",
             [AFTER_ONE_TWICE, AFTER_ONE],
@@ -492,7 +508,7 @@ fn sleeping() -> Vec<Named> {
 }
 
 /// Each with more than 300,000 states.
-const LARGE: [(&str, &str); 23] = [
+const LARGE: [(&str, &str); 24] = [
     ("one-queue", "3 CPUs, each keeps its CPU"),
     ("passed-over", "3 CPUs, each keeps its CPU"),
     ("waited-for", "3 CPUs, each keeps its CPU"),
@@ -516,6 +532,7 @@ const LARGE: [(&str, &str); 23] = [
     ("sleeping", "free, 3 tasks"),
     ("sleeping", "handed over, 3 tasks"),
     ("sleeping", "handed over after one, 3 tasks"),
+    ("sleeping", "handed over after one, two woken in vain"),
 ];
 
 pub fn parts() -> Vec<Part> {
@@ -646,6 +663,26 @@ pub fn parts() -> Vec<Part> {
                     ],
                 )
                 .wrong(NOT_ITS_LOCK),
+                tasks::<OneQueue, 2, 2>("ends in a list", [&[Note], &[]])
+                    .wrong("is still in a list of those who wait"),
+                // The first one has to keep it until the second one has asked.
+                tasks::<OneQueue, 2, 2>(
+                    "woken by a lock, ends",
+                    [
+                        &[
+                            Take(HandedOverAfterOne),
+                            LoopUntil(1),
+                            GiveBack(HandedOverAfterOne),
+                        ],
+                        &[Set, TakeOnce(HandedOverAfterOne)],
+                    ],
+                )
+                .wrong("has not asked again for the lock"),
+                tasks::<OneQueue, 2, 2>(
+                    "takes a lock while it is in a list",
+                    [&[Note, Take(HandedOverAfterOne)], &[]],
+                )
+                .wrong("takes a lock while it waits in another list"),
                 // In this one and the next two a task is ready, and the CPU that could run it has halted.
                 // The other CPU runs a task that waits until that one has run.
                 tasks::<NotesTooLate, 2, 2>("notes after the last look", NO_CPU_TO_SPARE)

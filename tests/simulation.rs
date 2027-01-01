@@ -163,6 +163,9 @@ impl<W: Way, const CPUS: usize, const TASKS: usize> Simulation<W, CPUS, TASKS> {
             "CPU {cpu} at {}",
             self.now
         );
+        let evens_at = self.on(cpu, |here| here.evens_at());
+        let allowed = self.rules.evens_at(cpu, evens_at);
+        assert_eq!(evens_at, allowed, "CPU {cpu} compares again");
         if next == Next::Same {
             return;
         }
