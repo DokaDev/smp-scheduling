@@ -190,7 +190,11 @@ impl<W: Way, const CPUS: usize, const TASKS: usize> Compared<W, CPUS, TASKS> {
             // Whom to call was settled in `next`. If that one has halted once more since, it has looked
             // before, and its new note is for others.
             let (count, ready) = (calls.count(), moved + self.rules.left(cpu));
-            assert!(count <= ready, "left: {ready} ready, calls {count}");
+            let least = self.rules.cpus[cpu].calls;
+            assert!(
+                (least..=ready).contains(&count),
+                "left: {ready} ready, calls {count}, at least {least}"
+            );
             for other in calls {
                 let of = &mut self.rules.cpus[other];
                 of.called |= of.state == State::Halted;

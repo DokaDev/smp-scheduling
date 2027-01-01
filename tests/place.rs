@@ -1,11 +1,14 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-//! What a report says about a task while a CPU waits for a lock in `left`.
+//! What others find while a CPU is about to take a lock: a report that asks where a task is, and CPUs that
+//! look for a task while it is on the way from one queue to another.
 
 use std::cell::RefCell;
 
 use smp_locks::Lock;
 use smp_locks::memory::Real;
-use smp_scheduling::way::{Fixed, OneQueue, PassedOver, Taking, WaitedFor, Way};
+use smp_scheduling::way::{
+    Fixed, Many, OneQueue, PassedOver, Queues, TAKES, Takes, Taking, WaitedFor, Way,
+};
 use smp_scheduling::{Here, Next, Place, Scheduler, Why};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -126,4 +129,54 @@ fn a_task_is_found_where_it_runs_before_left_is_done() {
     assert!(here(scheduler, 0).left().is_empty());
     LOOKS.set(None);
     assert_eq!(place(scheduler, 0), Place::Runs(1));
+}
+
+struct TakingHalf;
+
+impl Way for TakingHalf {
+    const QUEUES: Queues = Queues::Each;
+    const TAKES: Option<Takes> = Some(Takes {
+        many: Many::Half,
+        ..TAKES
+    });
+}
+
+#[test]
+fn all_who_have_halted_while_tasks_were_on_the_way_are_called() {
+    type Tried = Scheduler<Real, LookedAt, TakingHalf, 4, 5>;
+    let scheduler: &Tried = Box::leak(Box::new(Scheduler::NEW));
+    scheduler.set_turn(1000);
+    // SAFETY: there is one thread, and the scheduler stays where it is.
+    let here = |cpu| unsafe { scheduler.here(cpu) };
+    for task in 0..5 {
+        assert!(here(1).claim(task));
+        assert!(here(1).start(task, 1).is_empty());
+    }
+    thread_local!(static LOCKS: RefCell<usize> = const { RefCell::new(0) });
+    LOCKS.set(0);
+    LOOKS.set(Some(Box::new(move |at| {
+        if at != At::Lock {
+            return;
+        }
+        LOCKS.set(LOCKS.take() + 1);
+        // First the lock of the queue from which CPU 0 takes three, then that of its own one.
+        if LOCKS.with_borrow(|locks| *locks != 2) {
+            return;
+        }
+        // CPU 1 is done with the other two, and nobody finds anything.
+        assert_eq!(here(1).next(Why::Idle, 0), Next::Run(3));
+        assert!(here(1).left().is_empty());
+        assert_eq!(here(1).next(Why::Ends, 0), Next::Run(4));
+        assert!(here(1).left().is_empty());
+        assert_eq!(here(1).next(Why::Ends, 0), Next::Nothing);
+        assert!(here(1).left().is_empty());
+        for cpu in 1..4 {
+            assert_eq!(here(cpu).next(Why::Idle, 0), Next::Same);
+            assert!(here(cpu).about_to_halt());
+        }
+    })));
+    assert_eq!(here(0).next(Why::Idle, 0), Next::Run(0));
+    LOOKS.set(None);
+    // It runs one of the three.
+    assert_eq!(here(0).left().count(), 2);
 }

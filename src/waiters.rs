@@ -96,7 +96,7 @@ impl<M: Memory, L: Lock<M>, const CPUS: usize> Waiters<M, L, CPUS> {
     /// The running task does not wait any more. `false` if somebody has taken it out already: then its
     /// wakeup has come or is about to come. If it has not slept since `enter`, it has to sleep once to use
     /// that up. If it has, it must not: perhaps that was this wakeup. One that is left over only ends a
-    /// later sleep too early.
+    /// later sleep too early. What that means for a sleep until a time stands at `Why::SleepsUntil`.
     pub fn leave<W: Way, const TASKS: usize>(&self, here: &Here<'_, M, L, W, CPUS, TASKS>) -> bool {
         let task = here.running().expect("a task waits");
         // SAFETY: behind the lock.

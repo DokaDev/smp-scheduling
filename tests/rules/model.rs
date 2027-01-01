@@ -43,6 +43,8 @@ pub struct Cpu {
     pub halts: usize,
     /// Tasks that it has moved into its own queue. It calls others for them in `left`.
     pub moved: usize,
+    /// So many at least.
+    pub calls: usize,
     /// Times and tasks, in the order in which they are woken.
     sleepers: Vec<(Time, usize)>,
 }
@@ -96,6 +98,7 @@ impl Rules {
             switched: false,
             halts: 0,
             moved: 0,
+            calls: 0,
             began: 0,
             compared: 0,
             distance: W::EVENS.map_or(0, |evens| evens.every),
@@ -269,8 +272,21 @@ impl Rules {
             task.waits_there = true;
         }
         self.moves += many;
-        // The next one to run is among them.
+        // The next one to run is among them. For each other one it calls a CPU that has halted, as long as
+        // there are some that no other CPU is about to call.
+        let others_noted = self
+            .others(to)
+            .into_iter()
+            .filter(|cpu| self.cpus[*cpu].noted);
+        let noted = others_noted.count();
+        let others = self.cpus.iter().filter(|cpu| cpu.moved > 0);
+        let free = noted.saturating_sub(others.map(|cpu| cpu.calls).sum());
         self.cpus[to].moved = many - 1;
+        self.cpus[to].calls = if self.takes.is_some() {
+            free.min(many - 1)
+        } else {
+            0
+        };
         self.queues[to].extend(moved);
     }
 
