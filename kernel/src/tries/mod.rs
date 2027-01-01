@@ -4,6 +4,7 @@
 mod interrupts;
 mod meeting;
 mod registers;
+mod steps;
 mod wakeups;
 
 use crate::{apic, cpu, wake};
@@ -49,6 +50,7 @@ pub fn all() -> bool {
     registers::all(&mut tries);
     wakeups::all(&mut tries);
     interrupts::all(&mut tries);
+    steps::all(&mut tries);
     println!("TRIES {} as_expected={}", tries.made, tries.as_expected);
     tries.made == tries.as_expected
 }

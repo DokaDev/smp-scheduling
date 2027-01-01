@@ -20,7 +20,10 @@ use core::sync::atomic::{
 
 use smp_locks::memory::Real;
 use smp_locks::read_first::ReadFirst;
-use smp_scheduling::way::{Noted, NotesTooLate, NothingWaitsForLeft, OneQueue, Saved, Way};
+use smp_scheduling::way::{
+    Evens, Halted, Held, Noted, NotesTooLate, NothingWaitsForLeft, OneQueue, Queues, Saved, Takes,
+    Way, Woken,
+};
 use smp_scheduling::{Calls, Here, Next, Scheduler, Why};
 
 use crate::cpu::{self, CPUS, Cpu, InterruptsOff, MOST, Wait};
@@ -47,6 +50,8 @@ pub trait Sharing: Way + Sized {
     /// See `Watched`.
     const IS_WATCHED: bool = false;
     const HALT: fn() = cpu::halt_until_interrupt;
+    /// Whether a CPU that puts a task into a queue looks there again before it halts.
+    const LOOKS_AGAIN: bool = matches!(Self::QUEUES, Queues::One) || Self::TAKES.is_some();
 
     fn all() -> &'static Scheduler<Real, QueueLock, Self, MOST, TASKS>;
 }
@@ -71,14 +76,22 @@ macro_rules! sharing {
 pub struct Watched<W>(PhantomData<W>);
 
 impl<W: Way> Way for Watched<W> {
+    const QUEUES: Queues = W::QUEUES;
+    const TAKES: Option<Takes> = W::TAKES;
+    const EVENS: Option<Evens> = W::EVENS;
+    const WOKEN: Woken = W::WOKEN;
+    const HALTED: Halted = W::HALTED;
     const SAVED: Saved = W::SAVED;
     const NOTED: Noted = W::NOTED;
+    const HELD: Held = W::HELD;
 }
 
 /// One queue, and interrupts go on before the halt and not together with it. To see it go wrong.
 pub struct HaltsTooLate;
 
-impl Way for HaltsTooLate {}
+impl Way for HaltsTooLate {
+    const QUEUES: Queues = Queues::One;
+}
 
 sharing! {
     OneQueue {}
@@ -269,6 +282,11 @@ pub fn met_count() -> u64 {
     all_cpus(|own| &own.watched.met)
 }
 
+/// How often CPUs have halted for want of work since `on`.
+pub fn halt_count() -> u64 {
+    all_cpus(|own| &own.halts)
+}
+
 fn add_one(counter: &AtomicU64) {
     counter.store(counter.load(Relaxed) + 1, Relaxed);
 }
@@ -354,7 +372,7 @@ pub fn on<W: Sharing>(
         cuts: all(|task| &task.cuts).sum(),
         least_moves: all(|task| &task.moves).min().unwrap_or(0),
         cut_too_early: all(|task| &task.shortest_cut).any(|cut| cut < turn),
-        halts: all_cpus(|own| &own.halts),
+        halts: halt_count(),
         went_on: all_cpus(|own| &own.went_on),
         met: met_count(),
         between: all_cpus(|own| &own.watched.between),
@@ -382,7 +400,7 @@ fn until_all_ended<W: Sharing>() {
         act::<W>(|me| {
             halts = me.about_to_halt();
             let due = due(me);
-            waits_for_others = due == u64::MAX && interval == 0;
+            waits_for_others = W::LOOKS_AGAIN && due == u64::MAX && interval == 0;
             timer_at_the_latest(own, due);
             Calls::NOBODY
         });
@@ -390,8 +408,8 @@ fn until_all_ended<W: Sharing>() {
             add_one(&own.tasks.halts);
             own.waits(Wait::Work, 0);
             if waits_for_others {
-                // A CPU that puts a task into the queue looks there again before it halts. So if all have
-                // halted nothing is in it, and nobody is left who could wake a task.
+                // Who puts a task into a queue has looked there again. So if all have halted nothing is in
+                // any, and nobody is left who could wake a task.
                 let halted = WAIT_FOR_OTHERS.fetch_add(1, AcqRel) + 1;
                 let left = LEFT.load(Relaxed);
                 if halted == TAKE_PART.load(Relaxed) && left > 0 {

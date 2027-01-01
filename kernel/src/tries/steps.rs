@@ -1,0 +1,396 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+//! A CPU is stopped at every place of a stretch of code, one after the other, and another CPU does all of
+//! its part meanwhile. With the trap flag the CPU raises a debug exception after each instruction. At the
+//! chosen place the handler of that exception lets the other CPU begin, and waits until it is done.
+//!
+//! The flag belongs to the CPU, not to the task: a switch by a call does not exchange it. So the stretch
+//! goes on behind a switch, on the stack of whatever runs there, up to the halt.
+
+use core::arch::{asm, naked_asm};
+use core::fmt::Arguments;
+use core::sync::atomic::{
+    AtomicBool, AtomicU64,
+    Ordering::{Acquire, Relaxed, Release},
+};
+
+use smp_scheduling::way::{NotesTooLate, NothingWaitsForLeft, OneQueue};
+
+use super::wakeups::{List, Waits};
+use super::{LIMIT_US, Tries};
+use crate::exceptions::{self, set_handler};
+use crate::tasks::{self, HaltsTooLate, NO_END, Sharing, Watched};
+use crate::{apic, cpu, wake};
+
+const TRAP: u64 = 1 << 8;
+
+pub fn all(tries: &mut Tries) {
+    if wake::there() < 2 {
+        return;
+    }
+    set_handler(exceptions::DEBUG, after_instruction);
+    sleeps::<OneQueue>(tries, "one_queue", false);
+    sleeps::<NotesTooLate>(tries, "notes_after_last_look", true);
+    sleeps::<HaltsTooLate>(tries, "interrupts_on_before_the_halt", true);
+    for how in [Waits::LooksFirst, Waits::NotesFirst, Waits::BehindLock] {
+        looks_and_notes(tries, how);
+    }
+    wakes(tries);
+    if wake::there() > 2 {
+        two_wake(tries);
+    }
+    loses_its_stack::<Watched<OneQueue>>(tries, "put_back_by_left", false);
+    if cpu::is_emulated() {
+        loses_its_stack::<Watched<NothingWaitsForLeft>>(tries, "nothing", true);
+    }
+    exceptions::report(exceptions::DEBUG);
+}
+
+/// What the tasks do for the place with this number.
+#[derive(Clone, Copy)]
+struct Parts<'a> {
+    /// The first one, one instruction after the other.
+    stretch: &'a (dyn Fn(u64) + Sync),
+    /// The first one afterwards.
+    behind_it: &'a (dyn Fn(u64) + Sync),
+    /// The second one, when the first one has been stopped.
+    other: &'a (dyn Fn(u64) + Sync),
+    /// Whether the second one sleeps in there. It is as far as it can get when its CPU has halted.
+    other_halts: bool,
+    /// Helps the one that does not come back.
+    rescue: &'a (dyn Fn() + Sync),
+    /// A third one, if there is one, again and again, and what lets it see the end.
+    third: &'a (dyn Fn() + Sync),
+    at_end: &'a (dyn Fn() + Sync),
+}
+
+impl Parts<'_> {
+    const NONE: Self = Parts {
+        stretch: &|_| {},
+        behind_it: &|_| {},
+        other: &|_| {},
+        other_halts: false,
+        rescue: &tasks::call_all_others,
+        third: &|| {},
+        at_end: &|| {},
+    };
+}
+
+/// The stretch: a task goes to sleep, and its CPU halts. The other one wakes it and keeps its CPU.
+fn sleeps<W: Sharing>(tries: &mut Tries, way: &str, goes_wrong: bool) {
+    let parts = Parts {
+        stretch: &|_| tasks::sleep::<W>(),
+        other: &|_| tasks::wake::<W>(0),
+        ..Parts::NONE
+    };
+    let name = format_args!("sleeps way={way}");
+    stop_everywhere::<W>(tries, [2, 2], name, goes_wrong, &parts);
+}
+
+/// The stretch: a task looks for something, waits for it in a list and sleeps. The other one makes it
+/// ready and wakes whoever is in the list.
+fn looks_and_notes(tries: &mut Tries, how: Waits) {
+    let list = List::NEW;
+    let ready = AtomicU64::new(0);
+    let wakes = || tasks::act::<OneQueue>(|me| list.wake_first(me));
+    let parts = Parts {
+        stretch: &|place| {
+            if how.has_to_sleep(&list, || ready.load(Acquire) >= place) {
+                tasks::sleep::<OneQueue>();
+            }
+        },
+        other: &|place| {
+            ready.store(place, Release);
+            wakes();
+        },
+        rescue: &wakes,
+        ..Parts::NONE
+    };
+    let name = format_args!("waits_in_a_list how={how:?}");
+    stop_everywhere::<OneQueue>(tries, [2, 2], name, how == Waits::LooksFirst, &parts);
+}
+
+/// The stretch: a task wakes the other one, which goes to sleep meanwhile.
+fn wakes(tries: &mut Tries) {
+    let parts = Parts {
+        stretch: &|_| tasks::wake::<OneQueue>(1),
+        other: &|_| tasks::sleep::<OneQueue>(),
+        other_halts: true,
+        ..Parts::NONE
+    };
+    let name = format_args!("wakes other=goes_to_sleep");
+    stop_everywhere::<OneQueue>(tries, [2, 2], name, false, &parts);
+}
+
+/// The stretch: a task wakes one that sleeps, whose CPU has halted. The other one wakes the same one. It
+/// has to come back from two sleeps, and not from a third one.
+fn two_wake(tries: &mut Tries) {
+    const SLEEPER: usize = 2;
+    let slept = AtomicU64::new(0);
+    let parts = Parts {
+        stretch: &|_| tasks::wake::<OneQueue>(SLEEPER),
+        behind_it: &|place| {
+            let begin = cpu::now();
+            while slept.load(Acquire) < 2 * place {
+                if cpu::now() - begin > apic::from_us(50_000) {
+                    WRONG_AT.store(place, Relaxed);
+                    tasks::call_all_others();
+                    return;
+                }
+                core::hint::spin_loop();
+            }
+            // Time to come back once more, and to halt.
+            let halts = tasks::halt_count();
+            while cpu::now() - begin < apic::from_us(20) && tasks::halt_count() == halts {
+                core::hint::spin_loop();
+            }
+            if slept.load(Acquire) > 2 * place {
+                WRONG_AT.store(place, Relaxed);
+            }
+        },
+        other: &|_| tasks::wake::<OneQueue>(SLEEPER),
+        third: &|| {
+            tasks::sleep::<OneQueue>();
+            slept.fetch_add(1, Release);
+        },
+        at_end: &|| tasks::wake::<OneQueue>(SLEEPER),
+        ..Parts::NONE
+    };
+    let name = format_args!("wakes other=wakes_the_same");
+    stop_everywhere::<OneQueue>(tries, [3, 3], name, false, &parts);
+}
+
+/// The stretch: a task goes to sleep, or gives up while a third one is ready. The other one wakes it and
+/// gives up itself, and so takes it if it is in the queue.
+fn loses_its_stack<W: Sharing>(tries: &mut Tries, prevents: &str, goes_wrong: bool) {
+    let sleeps = Parts {
+        stretch: &|_| tasks::sleep::<W>(),
+        other: &|_| {
+            tasks::wake::<W>(0);
+            tasks::give_up::<W>();
+        },
+        ..Parts::NONE
+    };
+    let gives_up = Parts {
+        stretch: &|_| tasks::give_up::<W>(),
+        // Uses up the wakeup.
+        behind_it: &|_| tasks::sleep::<W>(),
+        third: &|| {
+            tasks::give_up::<W>();
+            // The CPU may come from the stretch.
+            trap_off();
+        },
+        ..sleeps
+    };
+    for (what, count, parts) in [("sleeps", 2, sleeps), ("gives_up", 3, gives_up)] {
+        let name = format_args!("{what} other=takes_it prevents={prevents}");
+        stop_everywhere::<W>(tries, [2, count], name, goes_wrong, &parts);
+    }
+}
+
+/// Instructions of the stretch so far.
+static STEPS: AtomicU64 = AtomicU64::new(0);
+/// The number of the place where the CPU is to be stopped, from 1 on, and its address.
+static CHOSEN: AtomicU64 = AtomicU64::new(0);
+static ADDRESS: AtomicU64 = AtomicU64::new(0);
+/// For which place the other one may begin, and for which it is done.
+static BEGIN: AtomicU64 = AtomicU64::new(0);
+static DONE: AtomicU64 = AtomicU64::new(0);
+static OTHER_HALTS: AtomicBool = AtomicBool::new(false);
+/// The last place at which the other one got as far as it can before the stretch went on. At the others it
+/// waited for a lock that the stopped CPU had, or took longer than `LIMIT_US` in `let_other_begin`.
+static DONE_AT: AtomicU64 = AtomicU64::new(0);
+/// The last place at which one of them did not come back, or the other one wanted to go to a stack that the
+/// stopped CPU had not left.
+static WRONG_AT: AtomicU64 = AtomicU64::new(0);
+
+/// As many CPUs and tasks as `counts` says.
+fn stop_everywhere<W: Sharing>(
+    tries: &mut Tries,
+    counts: [usize; 2],
+    name: Arguments,
+    goes_wrong: bool,
+    parts: &Parts,
+) {
+    for counter in [&CHOSEN, &BEGIN, &DONE, &DONE_AT, &WRONG_AT] {
+        counter.store(0, Relaxed);
+    }
+    OTHER_HALTS.store(parts.other_halts, Relaxed);
+    // One that comes back later than this was not woken. If that is expected at many places, sooner.
+    let limit = apic::from_us(if goes_wrong { 5000 } else { 50_000 });
+    let comes_back = |place: u64, is_back: &dyn Fn() -> bool| {
+        let begin = cpu::now();
+        while !is_back() {
+            if cpu::now() - begin > limit {
+                WRONG_AT.store(place, Relaxed);
+                (parts.rescue)();
+                while !is_back() {
+                    core::hint::spin_loop();
+                }
+            }
+            core::hint::spin_loop();
+        }
+    };
+    let [waits, behind, looked] = [const { AtomicU64::new(0) }; 3];
+    let [places, done, wrong, wrong_later, first, last] = [const { AtomicU64::new(0) }; 6];
+    let finished = AtomicBool::new(false);
+
+    let stepped = || {
+        for place in 1.. {
+            while waits.load(Acquire) < place {
+                core::hint::spin_loop();
+            }
+            STEPS.store(0, Relaxed);
+            CHOSEN.store(place, Relaxed);
+            trap_on();
+            (parts.stretch)(place);
+            trap_off();
+            // If the other one has taken this task, it has no CPU itself now.
+            DONE.store(place, Release);
+            let is_over = STEPS.load(Relaxed) < place;
+            // If nobody was stopped the other one begins now, unless the halt has let it.
+            BEGIN.store(place, Release);
+            (parts.behind_it)(place);
+            behind.store(place, Release);
+            comes_back(place, &|| looked.load(Acquire) >= place);
+            let is_wrong = WRONG_AT.load(Relaxed) == place;
+            let was_done = DONE_AT.load(Relaxed) == place;
+            if is_wrong && was_done {
+                let address = ADDRESS.load(Relaxed);
+                if wrong.fetch_add(1, Relaxed) == 0 {
+                    first.store(address, Relaxed);
+                }
+                last.store(address, Relaxed);
+            }
+            // The other one was done later, or nobody was stopped: where the stretch was when it went
+            // wrong is not known.
+            wrong_later.fetch_add(u64::from(is_wrong && !was_done), Relaxed);
+            if is_over {
+                places.store(place - 1, Relaxed);
+                finished.store(true, Release);
+                (parts.at_end)();
+                return;
+            }
+            done.fetch_add(u64::from(was_done), Relaxed);
+        }
+    };
+    let other = || {
+        for place in 1.. {
+            waits.store(place, Release);
+            while BEGIN.load(Acquire) < place {
+                if finished.load(Acquire) {
+                    return;
+                }
+                core::hint::spin_loop();
+            }
+            (parts.other)(place);
+            DONE.store(place, Release);
+            comes_back(place, &|| behind.load(Acquire) >= place);
+            looked.store(place, Release);
+        }
+    };
+    let [cpus, count] = counts;
+    let work = |task| match task {
+        0 => stepped(),
+        1 => other(),
+        _ => {
+            while !finished.load(Acquire) {
+                (parts.third)();
+            }
+        }
+    };
+    let ran = tasks::on::<W>(cpus, count, "steps", LIMIT_US, NO_END, &work);
+    let [places, done, wrong, wrong_later, first, last] =
+        [places, done, wrong, wrong_later, first, last].map(AtomicU64::into_inner);
+    print!(
+        "STEPS {name} places={places} done_meanwhile={done} wrong={wrong} not_done={} \
+         wrong_later={wrong_later}",
+        places - done
+    );
+    if wrong > 0 {
+        print!(" from={first:#x} to={last:#x}");
+    }
+    // Without protection two CPUs meet on a stack at other times too.
+    let right = ran.ended == count && wrong + wrong_later == 0 && ran.met == 0;
+    let as_expected = if goes_wrong { wrong > 0 } else { right };
+    tries.ends(as_expected && done > places / 2);
+}
+
+fn trap_on() {
+    // SAFETY: the debug exception has a handler that comes back.
+    unsafe { asm!("pushfq", "or qword ptr [rsp], {}", "popfq", const TRAP) };
+}
+
+fn trap_off() {
+    // SAFETY: as above.
+    unsafe { asm!("pushfq", "and qword ptr [rsp], ~{}", "popfq", const TRAP) };
+}
+
+/// What the CPU pushes.
+#[repr(C)]
+struct Frame {
+    rip: u64,
+    cs: u64,
+    rflags: u64,
+    rsp: u64,
+    ss: u64,
+}
+
+/// Handler of the debug exception. 5 and 9 words: the stack is aligned for the call.
+#[unsafe(naked)]
+extern "C" fn after_instruction() {
+    naked_asm!(
+        "push rax", "push rcx", "push rdx", "push rsi", "push rdi",
+        "push r8", "push r9", "push r10", "push r11",
+        "cld",
+        "lea rdi, [rsp + 9 * 8]",
+        "call {step}",
+        "pop r11", "pop r10", "pop r9", "pop r8",
+        "pop rdi", "pop rsi", "pop rdx", "pop rcx", "pop rax",
+        "iretq",
+        step = sym step,
+    )
+}
+
+extern "C" fn step(frame: &mut Frame) {
+    const STI: u8 = 0xfb;
+    const HLT: u8 = 0xf4;
+
+    let place = STEPS.load(Relaxed) + 1;
+    STEPS.store(place, Relaxed);
+    if place == CHOSEN.load(Relaxed) {
+        frame.rflags &= !TRAP;
+        ADDRESS.store(frame.rip, Relaxed);
+        let_other_begin(place);
+        return;
+    }
+    // SAFETY: the next instructions of the kernel. They can be read, and are not the last of its image.
+    let next = unsafe { (frame.rip as *const [u8; 2]).read_unaligned() };
+    // With the flag set the CPU may not halt. And behind `sti` the exception would let an interrupt in
+    // that otherwise waits for the `hlt`.
+    if next[0] == HLT || next == [STI, HLT] {
+        frame.rflags &= !TRAP;
+        BEGIN.store(CHOSEN.load(Relaxed), Release);
+    }
+}
+
+/// Comes back when it is as far as it can get.
+fn let_other_begin(place: u64) {
+    /// Longer than it takes. If a lock is held here it does not get further.
+    const LIMIT_US: u64 = 1000;
+
+    let [met, halts] = [tasks::met_count(), tasks::halt_count()];
+    let begin = cpu::now();
+    BEGIN.store(place, Release);
+    while cpu::now() - begin < apic::from_us(LIMIT_US) {
+        let meets = tasks::met_count() != met;
+        if meets {
+            WRONG_AT.store(place, Relaxed);
+        }
+        let has_halted = OTHER_HALTS.load(Relaxed) && tasks::halt_count() != halts;
+        if meets || has_halted || DONE.load(Acquire) >= place {
+            DONE_AT.store(place, Relaxed);
+            return;
+        }
+        core::hint::spin_loop();
+    }
+}

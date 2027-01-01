@@ -6,6 +6,7 @@ use core::sync::atomic::{
     Ordering::{Acquire, Relaxed, Release},
 };
 
+use smp_locks::memory::Real;
 use smp_scheduling::Calls;
 use smp_scheduling::waiters::Waiters;
 use smp_scheduling::way::{NotesTooLate, NothingWaitsForLeft, OneQueue};
@@ -149,7 +150,7 @@ fn waker_goes_on<W: Sharing>(tries: &mut Tries, cpus: usize, noted: &str, lies_e
 
 /// How a task waits for something that another one makes ready.
 #[derive(Clone, Copy, PartialEq, Debug)]
-enum Waits {
+pub enum Waits {
     /// It looks, then notes that it waits, then sleeps.
     LooksFirst,
     /// It notes that it waits, then looks, then sleeps or takes the note back.
@@ -158,13 +159,44 @@ enum Waits {
     BehindLock,
 }
 
+pub type List = Waiters<Real, QueueLock, { cpu::MOST }>;
+
+impl Waits {
+    /// Everything up to the sleep.
+    pub fn has_to_sleep(self, list: &List, is_ready: impl Fn() -> bool) -> bool {
+        let mut sleeps = false;
+        match self {
+            Waits::LooksFirst => {
+                sleeps = !is_ready();
+                if sleeps {
+                    tasks::act::<OneQueue>(|me| {
+                        list.enter(me);
+                        Calls::NOBODY
+                    });
+                }
+            }
+            Waits::NotesFirst => tasks::act::<OneQueue>(|me| {
+                list.enter(me);
+                // Whoever has taken it out of the list wakes it, and that has to be used up.
+                sleeps = !is_ready() || !list.leave(me);
+                Calls::NOBODY
+            }),
+            Waits::BehindLock => tasks::act::<OneQueue>(|me| {
+                sleeps = list.enter_unless(me, is_ready);
+                Calls::NOBODY
+            }),
+        }
+        sleeps
+    }
+}
+
 /// In each pair one task waits for what the other one makes ready, in a list of its own. The other one
 /// steers close to the moment at which the first one looks: earlier if it had to wait, later if it found
 /// what it waits for. If no answer comes it wakes once more, and that wakeup finds the task in the list.
 fn looks_and_notes(tries: &mut Tries, cpus: usize, pairs: usize, waits: Waits) {
     #[repr(align(128))]
     struct Pair {
-        list: Waiters<smp_locks::memory::Real, QueueLock, { cpu::MOST }>,
+        list: List,
         ready: AtomicU64,
         /// Twice the number of the round, and 1 more if the first one had to wait in it.
         answered: AtomicU64,
@@ -175,7 +207,7 @@ fn looks_and_notes(tries: &mut Tries, cpus: usize, pairs: usize, waits: Waits) {
     let most = most_rounds(loses);
     let all = [const {
         Pair {
-            list: Waiters::NEW,
+            list: List::NEW,
             ready: AtomicU64::new(0),
             answered: AtomicU64::new(0),
             meeting: Meeting::new(),
@@ -186,28 +218,7 @@ fn looks_and_notes(tries: &mut Tries, cpus: usize, pairs: usize, waits: Waits) {
     let waiting = |pair: &Pair| {
         for round in 1.. {
             let is_ready = || pair.ready.load(Acquire) >= round;
-            let mut sleeps = false;
-            match waits {
-                Waits::LooksFirst => {
-                    sleeps = !is_ready();
-                    if sleeps {
-                        tasks::act::<OneQueue>(|me| {
-                            pair.list.enter(me);
-                            Calls::NOBODY
-                        });
-                    }
-                }
-                Waits::NotesFirst => tasks::act::<OneQueue>(|me| {
-                    pair.list.enter(me);
-                    // Whoever has taken it out of the list wakes it, and that has to be used up.
-                    sleeps = !is_ready() || !pair.list.leave(me);
-                    Calls::NOBODY
-                }),
-                Waits::BehindLock => tasks::act::<OneQueue>(|me| {
-                    sleeps = pair.list.enter_unless(me, is_ready);
-                    Calls::NOBODY
-                }),
-            }
+            let sleeps = waits.has_to_sleep(&pair.list, is_ready);
             if sleeps {
                 tasks::sleep::<OneQueue>();
             }

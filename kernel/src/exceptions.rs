@@ -12,6 +12,7 @@ use crate::stacks::Stack;
 
 /// Of the exceptions.
 const COUNT: usize = 32;
+pub const DEBUG: u64 = 1;
 const NMI: u64 = 2;
 pub const DOUBLE_FAULT: u64 = 8;
 const MACHINE_CHECK: u64 = 18;
@@ -157,8 +158,7 @@ pub fn start() {
             DOUBLE_FAULT | MACHINE_CHECK => segments::DOUBLE_FAULT_STACK,
             _ => 0,
         };
-        let entry = &raw const exception_entries as u64 + vector * 16;
-        set_gate(vector, entry, stack);
+        set_gate(vector, exception_entry(vector), stack);
     }
     set_gate(NMI, nmi_entry as *const () as u64, segments::NMI_STACK);
     load();
@@ -171,6 +171,15 @@ pub fn load() {
     unsafe {
         asm!("lidt [{}]", in(reg) &table, options(readonly, nostack, preserves_flags));
     }
+}
+
+fn exception_entry(vector: u64) -> u64 {
+    &raw const exception_entries as u64 + vector * 16
+}
+
+/// This exception ends in a report again, after `set_handler`.
+pub fn report(vector: u64) {
+    set_gate(vector, exception_entry(vector), 0);
 }
 
 /// `entry` is one of `interrupt_entry`, or ends with `iretq` in another way.
