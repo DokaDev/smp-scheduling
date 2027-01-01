@@ -207,10 +207,12 @@ fn alone<W: Sharing>(tries: &mut Tries, cpus: usize) {
     tries.ends(ran.ended == 1 && (ran.moves == 0 || may_move) && few_messages);
 }
 
-/// All tasks begin on the first CPU.
+/// All tasks begin on the first CPU. They go on until each CPU has had one, if the way shares them, but only
+/// for as long as a CPU may halt beside a ready task: the machine underneath may take a CPU away for longer
+/// than the tasks need. With KVM one got its first task after 35 ms.
 fn all_on_one<W: Sharing>(tries: &mut Tries, cpus: usize) {
     const TURN_US: u64 = 200;
-    /// Of each task. The machine underneath may take a CPU away for a while, and it has to get one as well.
+    /// Of each task, at least.
     const TURNS: u64 = 40;
 
     let tasks = 2 * cpus;
@@ -221,8 +223,18 @@ fn all_on_one<W: Sharing>(tries: &mut Tries, cpus: usize) {
         tasks,
         on: &|_| 0,
     };
+    let shares = W::LOOKS_AGAIN || W::EVENS.is_some();
+    let some_wait = || {
+        shares
+            && first[..cpus]
+                .iter()
+                .any(|time| time.load(Relaxed) == u64::MAX)
+    };
+    let end = cpu::now() + apic::from_us(super::STAYS_US);
     let ran = begin.run::<W>("all_on_one", LIMIT_US, TURN_US, &|task| {
-        while tasks::ran_of(task) < apic::from_us(TURN_US * TURNS) {
+        while tasks::ran_of(task) < apic::from_us(TURN_US * TURNS)
+            || some_wait() && cpu::now() < end
+        {
             first[cpu::this().number()].fetch_min(cpu::now(), Relaxed);
             registers::over_loop(task, 1, 1000);
         }
@@ -239,7 +251,6 @@ fn all_on_one<W: Sharing>(tries: &mut Tries, cpus: usize) {
         apic::to_us(latest),
         ran.moves
     );
-    let shares = W::LOOKS_AGAIN || W::EVENS.is_some();
     tries.ends(ran.ended == tasks && had_work == if shares { cpus } else { 1 });
 }
 
