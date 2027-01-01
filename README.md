@@ -28,7 +28,7 @@ Not looked at: priorities and deadlines, saving power, CPUs that share a cache i
 
 ## From the tries so far
 
-Commit 1e4301a, 14 boots without KVM and 13 with it, with 1 to 8 CPUs, one computer. Counted, not measured: nothing here says what is faster.
+Commit 1e4301a, 14 boots without KVM and 13 with it, with 1 to 8 CPUs, one computer. Counted, not measured: nothing here says what is faster. The times below are shares and not costs.
 
 **A wakeup that is lost**
 
@@ -40,9 +40,16 @@ Commit 1e4301a, 14 boots without KVM and 13 with it, with 1 to 8 CPUs, one compu
 
 A try ends when it has lost 3 or a few more.
 
-**Two CPUs on one stack.** If nobody waits until a CPU has left the stack of a task, another CPU was on it too, 3 times or more within 14 to 1,438 turns (without KVM only). Four ways prevent it, and with each of them it did not happen: the CPU that leaves puts the task back itself, others pass the task over, they wait for it, or the lock of the queue is held until then.
+**Two CPUs on one stack.** If nobody waits until a CPU has left the stack of a task, another CPU was on it too, 3 times or more within 14 to 1,438 turns. Four ways prevent it: the CPU that leaves puts the task back itself, others pass the task over, they wait for it, or the lock of the queue is held until then. To see it not only by chance, the first CPU was stopped at each instruction while another one tried to take the task:
 
-**9 tasks that compute, 8 CPUs, 50 ms.** Equal parts would be 44.4 ms. One boot each:
+| | Without protection | With each of the four ways |
+|---|---|---|
+| gives up | two CPUs on the stack 461 and 473 times, at 604 and 640 places | never, at 595 to 708 places |
+| sleeps | 154 and 157 times, at 437 places | never, at 435 to 476 places |
+
+Without protection it was tried without KVM only, the four ways with both.
+
+**9 tasks that compute, 8 CPUs, 50 ms.** Equal parts would be 44.4 ms. One boot each, the first row from another one than the rest. In a second boot of each kind the smallest part was up to 1.6 ms away from this with KVM, and up to 7.3 ms without it:
 
 | | Least and most with KVM | without KVM | Moved, with KVM |
 |---|---|---|---|
@@ -52,17 +59,17 @@ A try ends when it has lost 3 or a few more.
 | each CPU compares from time to time | 39.6, 46.6 | 42.2, 47.1 | 170 |
 | both | 41.7, 45.9 | 41.4, 47.6 | 156 |
 
-Taking alone does not make the parts equal: hardly any CPU runs out of work before the end, so one task at most is taken, and two tasks share one CPU nearly all the time.
+Taking alone does not make the parts equal if all tasks compute until the end: no CPU runs out of work before that, so one task at most is taken, and two share one CPU nearly all the time. Tasks that sleep or end earlier were not looked at here.
 
-**A lock that lets tasks sleep.** No addition was lost behind it, without it 2,531 to 2,972 of about 3,190. With 32 tasks, of which as many as there are CPUs only work, on 1 to 8 CPUs:
+**A lock that lets tasks sleep.** Tasks add to a number that is read and written in two steps, and 1 of 32 additions sleeps or loses its CPU on purpose between the two. Behind the lock none was lost, without it 2,531 to 2,972 of about 3,190. With 32 tasks, of which as many as there are CPUs only work, on 1 to 8 CPUs:
 
-| Given back | Sleeps for one turn, mean | at most | Others that had it meanwhile, at most |
+| Given back | Sleeps for one turn, mean | at most | Turns of others meanwhile, at most |
 |---|---|---|---|
 | handed to the next one | 0.99 to 1.00 | 1 | 53 |
 | free, but handed over to one that was woken in vain | 0.69 to 0.98 | 2 | 161 |
 | free for anybody | 0.41 to 0.91 | 100 | 3,071 |
 
-Looking in a loop first and sleeping after 200 µs, while the holder of the lock sleeps: whoever can see that the holder does not run looks once and sleeps, otherwise it looks 970 to 8,000 times.
+Looking in a loop first and sleeping after 200 µs, while the holder of the lock sleeps: whoever can see that the holder does not run looks once and sleeps, otherwise it looks 970 to 1,010 times without KVM and 5,800 to 8,000 times with it.
 
 What is to be tried and how: [plan.md](docs/plan.md). Mistakes put in on purpose, and who noticed them: [in the library](docs/mistakes.md), [in the kernel](docs/mistakes-kernel.md).
 
