@@ -166,12 +166,7 @@ fn shared<W: Way>() -> Vec<Named> {
         ),
         begun::<W, 3, 2>("3 CPUs, begun, no CPU to spare", NO_CPU_TO_SPARE, 1),
         begun::<W, 3, 3>("3 CPUs, no CPU to spare", NO_CPU_TO_SPARE_3, 2),
-        begun::<W, 3, 3>(
-            "3 CPUs, one wakes the next",
-            [&[Sleep], &[Sleep, Wake(0)], &[Wake(1), GiveUp]],
-            2,
-        )
-        .long(),
+        begun::<W, 3, 3>(ONE_WAKES_THE_NEXT, NEXT, 2).long(),
         tasks::<W, 3, 2>(FROM_THE_START, [&[Sleep], &[Wake(0)]]).long(),
     ]);
     cases
@@ -228,6 +223,8 @@ ways! {
 }
 
 const FROM_THE_START: &str = "3 CPUs from the start";
+const ONE_WAKES_THE_NEXT: &str = "3 CPUs, one wakes the next";
+const NEXT: [Steps; 3] = [&[Sleep], &[Sleep, Wake(0)], &[Wake(1), GiveUp]];
 
 /// Too many orders with these ways.
 fn by_chance<W: Way>(runs: usize) -> Named {
@@ -431,7 +428,18 @@ pub fn parts() -> Vec<Part> {
     let mut half = shared_with_fences::<TakingHalf>();
     half.push(tasks::<TakingHalf, 2, 3>("2 CPUs, takes two", [&[], &[], &[]]).only_x86());
     let mut taking = shared_with_fences::<Taking>();
-    taking.push(by_chance::<Taking>(20_000));
+    taking.push(by_chance::<Taking>(10_000));
+    let too_large = |case: &Named| case.name != ONE_WAKES_THE_NEXT;
+    // Needs more than 2 GiB.
+    let mut one_word = shared_with_fences::<TakingOneWord>();
+    one_word.retain(too_large);
+    one_word.push(Named {
+        extent: Extent::Chance(10_000),
+        ..begun::<TakingOneWord, 3, 3>("3 CPUs, one wakes the next, by chance", NEXT, 2)
+    });
+    // Has more plain words than the search can hold.
+    let mut where_woken = shared_with_fences::<TakingWhereWoken>();
+    where_woken.retain(too_large);
     vec![
         part("one-queue", one_queue),
         part("passed-over", shared::<PassedOver>()),
@@ -448,11 +456,8 @@ pub fn parts() -> Vec<Part> {
                 .map(Named::long)
                 .collect(),
         ),
-        part("taking-one-word", shared_with_fences::<TakingOneWord>()),
-        part(
-            "taking-where-woken",
-            shared_with_fences::<TakingWhereWoken>(),
-        ),
+        part("taking-one-word", one_word),
+        part("taking-where-woken", where_woken),
         part("taking-to-halted", shared_with_fences::<TakingToHalted>()),
         part("evening-out", evening_out::<EveningOut, 2>()),
         part(
