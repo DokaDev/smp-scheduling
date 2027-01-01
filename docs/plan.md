@@ -83,7 +83,7 @@ KVM, with nothing else running, several boots.
 | a task wakes another one | from the call until the other one runs: on the same CPU, on one that has halted for 50 µs and for 5 ms, on one that looks in a loop, on one that is busy |
 | a message to another CPU | what the sender pays, and when it arrives |
 | work that comes unevenly | many tasks of different length, started on one CPU. Time until all are done, against the best possible, for each way |
-| shares | 3 tasks on 2 CPUs, 9 on 8, after 0.1 and 1 s. Evening out every 4 and every 5 turns: in the simulation 5 is better, but part of that came from turns that all end at the same moment |
+| shares | 3 tasks on 2 CPUs, 9 on 8, after 0.1 and 1 s. Evening out every 4 turns, every 5, and after 2 to 6 by chance. In the simulation the last one is the most equal with every number of tasks, but there it costs nothing to move a task |
 | a task moves to another CPU | time for its next pass over 4 KiB to 4 MiB |
 | loop or sleep | work behind the lock from 0.1 µs to 1 ms, 2 to 32 tasks. Sleep at once, only loop, loop for as long as half a switch, one or two take and then sleep. Turns in a second, and the CPU time that the waiting takes |
 | fewer real CPUs than the machine has | the rows about waking, loop or sleep, and uneven work |
