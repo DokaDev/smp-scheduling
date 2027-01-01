@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 //! What docs/plan.md wants to see tried in the machine.
 
+mod interrupts;
+mod meeting;
 mod registers;
 mod wakeups;
 
@@ -46,6 +48,7 @@ pub fn all() -> bool {
     };
     registers::all(&mut tries);
     wakeups::all(&mut tries);
+    interrupts::all(&mut tries);
     println!("TRIES {} as_expected={}", tries.made, tries.as_expected);
     tries.made == tries.as_expected
 }

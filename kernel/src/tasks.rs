@@ -10,6 +10,7 @@
 //! with one task or with the next one, and never with a lock of the library. So it may wake tasks.
 
 use core::cell::UnsafeCell;
+use core::marker::PhantomData;
 use core::sync::atomic::{
     AtomicBool, AtomicU64, AtomicUsize,
     Ordering::{AcqRel, Acquire, Relaxed, Release},
@@ -17,7 +18,7 @@ use core::sync::atomic::{
 
 use smp_locks::memory::Real;
 use smp_locks::read_first::ReadFirst;
-use smp_scheduling::way::{NotesTooLate, OneQueue, Way};
+use smp_scheduling::way::{Noted, NotesTooLate, NothingWaitsForLeft, OneQueue, Saved, Way};
 use smp_scheduling::{Calls, Here, Next, Scheduler, Why};
 
 use crate::cpu::{self, CPUS, Cpu, InterruptsOff, MOST, Wait};
@@ -41,12 +42,18 @@ pub type Me<'a, W> = Here<'a, Real, QueueLock, W, MOST, TASKS>;
 /// A way to share the tasks, with the queues that belong to it: each has its own, so that the library is
 /// not asked at run time which one it is.
 pub trait Sharing: Way + Sized {
+    /// See `Watched`.
+    const IS_WATCHED: bool = false;
+    const HALT: fn() = cpu::halt_until_interrupt;
+
     fn all() -> &'static Scheduler<Real, QueueLock, Self, MOST, TASKS>;
 }
 
 macro_rules! sharing {
-    ($($way:ty),+) => {
+    ($($way:ty { $($other:item)* })+) => {
         $(impl Sharing for $way {
+            $($other)*
+
             #[inline(always)]
             fn all() -> &'static Scheduler<Real, QueueLock, Self, MOST, TASKS> {
                 static ALL: Scheduler<Real, QueueLock, $way, MOST, TASKS> = Scheduler::NEW;
@@ -56,7 +63,34 @@ macro_rules! sharing {
     };
 }
 
-sharing!(OneQueue, NotesTooLate);
+/// The same way, and the CPU looks before each switch whether another one is still on the stack where it
+/// wants to go. That is counted, and it waits until the other one has left: a way that does not prevent
+/// it shows that, and damages nothing. It counts as well how often its timer was due during a switch.
+pub struct Watched<W>(PhantomData<W>);
+
+impl<W: Way> Way for Watched<W> {
+    const SAVED: Saved = W::SAVED;
+    const NOTED: Noted = W::NOTED;
+}
+
+/// One queue, and interrupts go on before the halt and not together with it. To see it go wrong.
+pub struct HaltsTooLate;
+
+impl Way for HaltsTooLate {}
+
+sharing! {
+    OneQueue {}
+    NotesTooLate {}
+    HaltsTooLate {
+        const HALT: fn() = cpu::halt_after_interrupts_on;
+    }
+    Watched<OneQueue> {
+        const IS_WATCHED: bool = true;
+    }
+    Watched<NothingWaitsForLeft> {
+        const IS_WATCHED: bool = true;
+    }
+}
 
 /// Of a CPU. Only the CPU itself writes here, with interrupts off.
 pub struct Own {
@@ -69,6 +103,22 @@ pub struct Own {
     halts: AtomicU64,
     /// How often a turn was over and the task went on, although more tasks were there than CPUs.
     went_on: AtomicU64,
+    /// When the next interrupt of `interrupted` is due.
+    next_interrupt: AtomicU64,
+    watched: WatchedCpu,
+}
+
+/// See `Watched`.
+struct WatchedCpu {
+    /// Whose stack it leaves, or `MAIN`.
+    leaves: AtomicUsize,
+    /// The last switch.
+    began: AtomicU64,
+    ended: AtomicU64,
+    /// How often another CPU was still on the stack.
+    met: AtomicU64,
+    /// How often the timer was due during a switch.
+    between: AtomicU64,
 }
 
 impl Own {
@@ -79,6 +129,14 @@ impl Own {
             began: AtomicU64::new(0),
             halts: AtomicU64::new(0),
             went_on: AtomicU64::new(0),
+            next_interrupt: AtomicU64::new(u64::MAX),
+            watched: WatchedCpu {
+                leaves: AtomicUsize::new(MAIN),
+                began: AtomicU64::new(0),
+                ended: AtomicU64::new(0),
+                met: AtomicU64::new(0),
+                between: AtomicU64::new(0),
+            },
         }
     }
 
@@ -129,6 +187,40 @@ unsafe impl Sync for Current {}
 
 static WORK: Current = Current(UnsafeCell::new(None));
 
+/// See `interrupted`: what the timer calls, and how often in steps of the time stamp counter, or 0.
+static INTERRUPT: Interrupt = Interrupt(UnsafeCell::new(None));
+static INTERVAL: AtomicU64 = AtomicU64::new(0);
+
+struct Interrupt(UnsafeCell<Option<*const (dyn Fn() + Sync)>>);
+
+// SAFETY: the first CPU writes it while there are no tasks, and only handlers that come while there are
+// tasks read it.
+unsafe impl Sync for Interrupt {}
+
+/// While `during` has tasks, the timer of each CPU that takes part calls `what` about every `us`
+/// microseconds, with interrupts off. Called by the first CPU while there are no tasks.
+pub fn interrupted(us: u64, what: &(dyn Fn() + Sync), during: impl FnOnce() -> Ran) -> Ran {
+    // SAFETY: there are no tasks before `during` and after it. The other lifetime is that of this call.
+    unsafe {
+        *INTERRUPT.0.get() = Some(core::mem::transmute::<
+            *const (dyn Fn() + Sync + '_),
+            *const (dyn Fn() + Sync),
+        >(what));
+    }
+    INTERVAL.store(apic::from_us(us), Relaxed);
+    let ran = during();
+    INTERVAL.store(0, Relaxed);
+    ran
+}
+
+/// See `interrupted`: this CPU calls `what` at this time next.
+pub fn interrupt_at(time: u64) {
+    let _off = InterruptsOff::new();
+    let cpu = cpu::this();
+    cpu.tasks.next_interrupt.store(time, Relaxed);
+    timer_at_the_latest(cpu, time);
+}
+
 /// How many CPUs take part, how many tasks there were at the start, and how many have not ended.
 static TAKE_PART: AtomicUsize = AtomicUsize::new(0);
 static STARTED: AtomicUsize = AtomicUsize::new(0);
@@ -151,6 +243,19 @@ pub struct Ran {
     pub halts: u64,
     /// How often a turn was over and the task went on, although more tasks were there than CPUs.
     pub went_on: u64,
+    /// See `Watched`: how often a CPU wanted to go to a stack that another one had not left, and how often
+    /// its timer was due during a switch.
+    pub met: u64,
+    pub between: u64,
+}
+
+fn all_cpus(of: fn(&Own) -> &AtomicU64) -> u64 {
+    CPUS.iter().map(|cpu| of(&cpu.tasks).load(Relaxed)).sum()
+}
+
+/// `met` of the tasks that run now, so far.
+pub fn met_count() -> u64 {
+    all_cpus(|own| &own.watched.met)
 }
 
 fn add_one(counter: &AtomicU64) {
@@ -185,9 +290,15 @@ pub fn on<W: Sharing>(
     TAKE_PART.store(cpus, Relaxed);
     STARTED.store(tasks, Relaxed);
     LEFT.store(tasks, Relaxed);
-    for cpu in &CPUS {
-        cpu.tasks.halts.store(0, Relaxed);
-        cpu.tasks.went_on.store(0, Relaxed);
+    for Cpu { tasks: own, .. } in &CPUS {
+        for counter in [
+            &own.halts,
+            &own.went_on,
+            &own.watched.met,
+            &own.watched.between,
+        ] {
+            counter.store(0, Relaxed);
+        }
     }
     for (number, task) in OF_TASKS[..tasks].iter().enumerate() {
         act::<W>(|me| {
@@ -231,15 +342,22 @@ pub fn on<W: Sharing>(
         cuts: all(|task| &task.cuts).sum(),
         least_moves: all(|task| &task.moves).min().unwrap_or(0),
         cut_too_early: all(|task| &task.shortest_cut).any(|cut| cut < turn),
-        halts: CPUS.iter().map(|cpu| cpu.tasks.halts.load(Relaxed)).sum(),
-        went_on: CPUS.iter().map(|cpu| cpu.tasks.went_on.load(Relaxed)).sum(),
+        halts: all_cpus(|own| &own.halts),
+        went_on: all_cpus(|own| &own.went_on),
+        met: met_count(),
+        between: all_cpus(|own| &own.watched.between),
     }
 }
 
 /// What a CPU does on its main stack while there are tasks.
 fn until_all_ended<W: Sharing>() {
     let own = cpu::this();
+    let next_interrupt = &own.tasks.next_interrupt;
     cpu::interrupts_off();
+    let interval = INTERVAL.load(Relaxed);
+    if interval > 0 {
+        next_interrupt.store(cpu::now() + interval, Relaxed);
+    }
     loop {
         // Comes back when there is nothing to do.
         change::<W>(Why::Idle, false);
@@ -256,10 +374,11 @@ fn until_all_ended<W: Sharing>() {
         if halts {
             add_one(&own.tasks.halts);
             own.waits(Wait::Work, 0);
-            cpu::halt_until_interrupt();
+            W::HALT();
             own.waits(Wait::Nothing, 0);
         }
     }
+    next_interrupt.store(u64::MAX, Relaxed);
     cpu::interrupts_on();
 }
 
@@ -320,7 +439,14 @@ unsafe fn change_by<W: Sharing>(why: Why, cut: bool, call: impl FnOnce(*mut u64,
     if to != MAIN {
         start_turn(cpu, to, now);
     }
-    own.running.store(to, Relaxed);
+    if W::IS_WATCHED {
+        own.watched.began.store(now, Relaxed);
+        own.watched.leaves.store(from, Release);
+    }
+    own.running.store(to, Release);
+    if W::IS_WATCHED {
+        wait_until_left(cpu, to);
+    }
     let stack_pointer = |of: usize| match of {
         MAIN => &own.main,
         task => &OF_TASKS[task].stack_pointer,
@@ -337,7 +463,35 @@ unsafe fn change_by<W: Sharing>(why: Why, cut: bool, call: impl FnOnce(*mut u64,
 
 /// The first thing on every stack after a switch to it: the CPU has left the other one.
 fn arrive<W: Sharing>() {
+    let watched = &cpu::this().tasks.watched;
+    if W::IS_WATCHED {
+        watched.leaves.store(MAIN, Release);
+    }
     act::<W>(|me| me.left());
+    if W::IS_WATCHED {
+        watched.ended.store(cpu::now(), Relaxed);
+    }
+}
+
+/// CPUs do not wait for each other in a circle here. Each one has taken its next task before others could
+/// take the one it leaves. So the one that it waits for has taken its own earlier.
+fn wait_until_left(cpu: &Cpu, task: usize) {
+    if task == MAIN {
+        return;
+    }
+    let is_there = |other: &Cpu| {
+        // In this order: a CPU writes `leaves` first and then `running`.
+        other.tasks.running.load(Acquire) == task
+            || other.tasks.watched.leaves.load(Acquire) == task
+    };
+    for other in CPUS.iter().filter(|other| other.number() != cpu.number()) {
+        if is_there(other) {
+            add_one(&cpu.tasks.watched.met);
+            while is_there(other) {
+                core::hint::spin_loop();
+            }
+        }
+    }
 }
 
 fn start_turn(cpu: &Cpu, task: usize, now: u64) {
@@ -358,7 +512,9 @@ fn due<W: Sharing>(me: &Me<'_, W>) -> u64 {
 /// Setting the timer leaves the virtual machine. So one that comes too early stays as it is, and `timer`
 /// looks at the time.
 fn timer_at_the_latest(cpu: &Cpu, time: u64) {
-    let time = time.min(cpu.deadline.load(Relaxed));
+    let time = time
+        .min(cpu.deadline.load(Relaxed))
+        .min(cpu.tasks.next_interrupt.load(Relaxed));
     let set = cpu.timer_set.load(Relaxed);
     if set == 0 || set > time {
         apic::set_timer(time);
@@ -370,15 +526,35 @@ interrupt_entry!(timer_entry<W: Sharing>, timer::<W>);
 /// The end of the interrupt was told to the controller before the switch: the next task runs outside of
 /// this interrupt.
 extern "C" fn timer<W: Sharing>(rip: u64) {
+    let cpu = cpu::this();
+    let was_due = cpu.timer_set.load(Relaxed);
     let Some((now, _)) = apic::timer_came(rip) else {
         return;
     };
+    let watched = &cpu.tasks.watched;
+    if W::IS_WATCHED
+        && (watched.began.load(Relaxed)..watched.ended.load(Relaxed)).contains(&was_due)
+    {
+        add_one(&watched.between);
+    }
+    let next_interrupt = &cpu.tasks.next_interrupt;
+    if now >= next_interrupt.load(Relaxed) {
+        let interval = INTERVAL.load(Relaxed);
+        // Not always the same: tasks that repeat something would be interrupted at the same place each time.
+        next_interrupt.store(now + interval + now % (interval / 4), Relaxed);
+        // SAFETY: this CPU has a time for the next one only while it takes part, and `interrupted` keeps
+        // the reference for longer.
+        if let Some(what) = unsafe { *INTERRUPT.0.get() } {
+            // SAFETY: as above.
+            unsafe { (*what)() };
+        }
+    }
     let mut over = false;
     act::<W>(|me| {
         let timer = me.timer(now as usize);
         over = timer.over;
         if !over {
-            timer_at_the_latest(cpu::this(), due(me));
+            timer_at_the_latest(cpu, due(me));
         }
         timer.calls
     });
@@ -423,6 +599,11 @@ pub fn give_up<W: Sharing>() {
 /// Comes back after the next `wake` for this task, or at once if there was one since the last sleep.
 pub fn sleep<W: Sharing>() {
     change::<W>(Why::Sleeps, false);
+}
+
+/// Comes back at this time or later. Nobody else wakes the task meanwhile.
+pub fn sleep_until<W: Sharing>(time: u64) {
+    change::<W>(Why::SleepsUntil(time as usize), false);
 }
 
 pub fn wake<W: Sharing>(task: usize) {

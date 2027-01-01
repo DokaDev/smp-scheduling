@@ -246,6 +246,13 @@ pub fn halt_until_interrupt() {
     unsafe { asm!("sti", "hlt", "cli", options(nostack)) };
 }
 
+/// The same in two steps, to see it go wrong: after the first one an interrupt can come whose work the halt
+/// then leaves lying.
+pub fn halt_after_interrupts_on() {
+    // SAFETY: as above.
+    unsafe { asm!("sti", "nop", "hlt", "cli", options(nostack)) };
+}
+
 /// Halts until `ready`. Interrupts are off when it looks, and when it returns.
 pub fn sleep_until(ready: impl Fn() -> bool) {
     interrupts_off();
