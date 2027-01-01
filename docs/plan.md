@@ -58,7 +58,7 @@ Within a queue the next one is always the one that has waited longest, and all t
 | a task ends while another one waits for its end | the stack is used again only after the CPU has left it |
 | a lock that lets sleep, 2 to 32 tasks on 1 to 8 CPUs | no addition lost, all tasks end |
 | the same, handed to the next one, or free for anybody | anybody: more turns, some wait long. Handed over: in order, and every turn costs a wakeup |
-| the same, free, but handed to a task that was woken once and did not get it | nearly as many turns as free, and nobody waits for good |
+| the same, free, but handed to a task that was woken once and did not get it | nobody waits for good. With one queue nearly as many turns as free, with own queues and short work perhaps far fewer |
 | wait in a loop for a while, then sleep. The holder is not running | the loop ends at once if the one who waits can see that |
 | two tasks wait for each other | noticed: nobody is ready, and no wakeup can come any more |
 
@@ -85,7 +85,7 @@ KVM, with nothing else running, several boots.
 | work that comes unevenly | many tasks of different length, started on one CPU. Time until all are done, against the best possible, for each way |
 | shares | 3 tasks on 2 CPUs, 9 on 8, after 0.1 and 1 s. Evening out every 4 turns, every 5, and after 2 to 6 by chance. In the simulation the last one is the most equal with every number of tasks, but there it costs nothing to move a task |
 | a task moves to another CPU | time for its next pass over 4 KiB to 4 MiB |
-| loop or sleep | work behind the lock from 0.1 µs to 1 ms, 2 to 32 tasks. Sleep at once, only loop, loop for as long as half a switch, one or two take and then sleep. Turns in a second, and the CPU time that the waiting takes |
+| loop or sleep | work behind the lock from 0.1 µs to 1 ms, 2 to 32 tasks, one queue and own queues. Sleep at once, only loop, loop for as long as half a switch, one or two take and then sleep. Turns in a second, wakeups for each turn, and the CPU time that the waiting takes |
 | fewer real CPUs than the machine has | the rows about waking, loop or sleep, and uneven work |
 
 Messages between CPUs are sent in fixed numbers. CPUs that have nothing to do halt, except where looking in a loop is what is measured.
