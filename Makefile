@@ -1,9 +1,11 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 .PHONY: check check-library check-kernel test boot clean
 
+# The tries of docs/plan.md once more, with other ways of the library.
+WAYS = stacks queues
 # Each ends in a report of the kernel that is made for it.
 REPORTS = page-fault overflow reports too-long task-overflow task-too-long all-wait
-RUNS = wake $(REPORTS)
+RUNS = wake $(WAYS) $(REPORTS)
 
 # Everything except the boot. The two parts do not depend on each other: make -j2 check.
 check: check-library check-kernel
@@ -26,7 +28,7 @@ test:
 
 # In QEMU with the loader of uefi-elf-loader. Needs /dev/kvm; tools/boot.sh tcg does not.
 boot:
-	for cpus in 1 2 3 4 8; do tools/boot.sh kvm $$cpus || exit 1; done
+	for run in "" stacks; do for cpus in 1 2 3 4 8; do tools/boot.sh kvm $$cpus $$run || exit 1; done; done
 	for run in $(REPORTS); do tools/boot.sh kvm 8 $$run || exit 1; done
 
 clean:
