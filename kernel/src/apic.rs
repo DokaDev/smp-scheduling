@@ -1,0 +1,253 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+//! The local interrupt controller of each CPU in x2APIC mode, where its registers are model specific
+//! registers: its timer, and messages to other CPUs. The old controller is taken out of the way.
+//!
+//! The timer runs once for each time it is set. Times are steps of the time stamp counter.
+
+use core::arch::asm;
+use core::arch::x86_64::__cpuid;
+use core::sync::atomic::{AtomicU64, Ordering::Relaxed};
+
+use crate::cpu::{self, CPUS, MOST, read, write};
+use crate::exceptions::{interrupt_entry, set_handler};
+use crate::machine::{self, out8};
+use crate::{report, tasks};
+
+/// Vectors. The old controller gets 0x20 to 0x2f.
+const TIMER: u64 = 0x40;
+const CALL: u64 = 0x41;
+const SPURIOUS: u64 = 0xff;
+const OLD: u8 = 0x20;
+
+const APIC_BASE: u32 = 0x1b;
+const ENABLED: u64 = 1 << 11;
+const X2APIC: u64 = 1 << 10;
+
+const ID: u32 = 0x802;
+const END_OF_INTERRUPT: u32 = 0x80b;
+const SPURIOUS_VECTOR: u32 = 0x80f;
+const SOFTWARE_ENABLE: u64 = 1 << 8;
+const COMMAND: u32 = 0x830;
+const TIMER_VECTOR: u32 = 0x832;
+const MASKED: u64 = 1 << 16;
+const INITIAL_COUNT: u32 = 0x838;
+const CURRENT_COUNT: u32 = 0x839;
+const DIVIDE: u32 = 0x83e;
+const DIVIDE_BY_1: u64 = 0b1011;
+
+/// Of a command. All that are sent have bit 14, which says that this is not the end of a level.
+const ASSERT: u64 = 1 << 14;
+const NMI: u64 = 0b100 << 8;
+const INIT: u64 = 0b101 << 8;
+const START: u64 = 0b110 << 8;
+/// All but the one that sends it.
+const ALL_OTHERS: u64 = 0b11 << 18;
+
+/// Steps of the time stamp counter, and of the timer, in `MEASURED_MS`.
+static STEPS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+const MEASURED_MS: u64 = 50;
+
+/// How many messages a CPU may send. Each one goes through the computer underneath, if there is one: all
+/// CPUs together send 200,000 in a boot at most.
+static MOST_SENT: AtomicU64 = AtomicU64::new(200_000 / MOST as u64);
+
+/// How often an interrupt came that nobody asked for: from the old controller or the spurious one.
+static NOBODY_ASKED: AtomicU64 = AtomicU64::new(0);
+
+interrupt_entry!(timer_entry, timer);
+interrupt_entry!(call_entry, call);
+
+/// Of the first CPU, before the others start. Interrupts stay off.
+pub fn start() {
+    assert!(__cpuid(1).ecx & 1 << 21 != 0, "the CPU has no x2APIC mode");
+    if cpu::is_emulated() {
+        MOST_SENT.store(u64::MAX, Relaxed);
+    }
+    for vector in [SPURIOUS, u64::from(OLD) + 7, u64::from(OLD) + 15] {
+        set_handler(vector, nobody_asked);
+    }
+    set_handler(TIMER, timer_entry);
+    set_handler(CALL, call_entry);
+    // SAFETY: nothing else uses the old controller, interrupts are off, and the two vectors at which it
+    // can still raise its line 7 with all lines masked have gates.
+    unsafe { move_old_controller() };
+    start_own();
+    measure();
+}
+
+/// Of the CPU that runs this.
+pub fn start_own() {
+    // SAFETY: the CPU has the mode, interrupts are off, and the vectors have gates. From "registers in
+    // memory" to x2APIC mode this takes one write, from "off" it takes two. The count is 0, so the
+    // timer does not come before it is set.
+    unsafe {
+        let base = read(APIC_BASE) | ENABLED;
+        write(APIC_BASE, base);
+        write(APIC_BASE, base | X2APIC);
+        write(SPURIOUS_VECTOR, SOFTWARE_ENABLE | SPURIOUS);
+        write(INITIAL_COUNT, 0);
+        write(DIVIDE, DIVIDE_BY_1);
+        write(TIMER_VECTOR, TIMER);
+        cpu::this().id.store(read(ID) as u32, Relaxed);
+    }
+}
+
+/// Both rates against the interval timer, which has a known one.
+fn measure() {
+    // SAFETY: interrupts are off, and the timer is masked while it counts.
+    unsafe {
+        write(TIMER_VECTOR, MASKED | TIMER);
+        write(INITIAL_COUNT, u64::from(u32::MAX));
+    }
+    let clock = || {
+        // SAFETY: reading the count changes nothing.
+        let count = u64::from(u32::MAX) - unsafe { read(CURRENT_COUNT) };
+        (cpu::now(), count)
+    };
+    let (start, end) = machine::over_50_ms(clock);
+    // SAFETY: as above. 0 stops it.
+    unsafe {
+        write(INITIAL_COUNT, 0);
+        write(TIMER_VECTOR, TIMER);
+    }
+    STEPS[0].store(end.0 - start.0, Relaxed);
+    STEPS[1].store(end.1 - start.1, Relaxed);
+    println!(
+        "RATES time_stamp_kHz={} timer_kHz={}",
+        (end.0 - start.0) / MEASURED_MS,
+        (end.1 - start.1) / MEASURED_MS
+    );
+}
+
+pub fn from_us(microseconds: u64) -> u64 {
+    scale(microseconds, STEPS[0].load(Relaxed), MEASURED_MS * 1000)
+}
+
+pub fn to_us(steps: u64) -> u64 {
+    scale(steps, MEASURED_MS * 1000, STEPS[0].load(Relaxed))
+}
+
+fn scale(value: u64, by: u64, of: u64) -> u64 {
+    (u128::from(value) * u128::from(by) / u128::from(of)) as u64
+}
+
+/// The interrupt comes at this time, or at once if it has passed. Replaces what was set before. If
+/// the count is too short for the time, the interrupt comes earlier, and `timer` sets it again.
+pub fn set_timer(time: u64) {
+    cpu::this().timer_set.store(time, Relaxed);
+    let steps = time.saturating_sub(cpu::now());
+    let [clock, timer] = STEPS.each_ref().map(|steps| steps.load(Relaxed));
+    // A count of 0 would stop the timer.
+    let count = (scale(steps, timer, clock) + 1).min(u64::from(u32::MAX));
+    // SAFETY: the vector has a gate.
+    unsafe { write(INITIAL_COUNT, count) };
+}
+
+pub fn stop_timer() {
+    cpu::this().timer_set.store(0, Relaxed);
+    // SAFETY: an interrupt that is on its way still has its gate.
+    unsafe { write(INITIAL_COUNT, 0) };
+}
+
+extern "C" fn timer(rip: u64) {
+    let own = cpu::this();
+    let now = cpu::now();
+    end_of_interrupt();
+    own.timer_came.store(now, Relaxed);
+    own.timer_set.store(0, Relaxed);
+    let deadline = own.deadline.load(Relaxed);
+    if deadline == 0 {
+        return;
+    }
+    if now >= deadline {
+        report::too_long(rip);
+    }
+    // May come back later, and on another CPU.
+    tasks::timer(now);
+}
+
+/// Only ends the halt. The CPU then looks for what it is called for.
+extern "C" fn call(_: u64) {
+    end_of_interrupt();
+}
+
+/// Without it no other interrupt of the same or a lower class comes.
+fn end_of_interrupt() {
+    // SAFETY: called once in each interrupt that the controller marks as being in service.
+    unsafe { write(END_OF_INTERRUPT, 0) };
+}
+
+/// A write to such a register does not wait for the writes to memory before it, and who gets the
+/// message looks at that memory.
+fn send(command: u64) {
+    // SAFETY: only waits. The callers send INIT, a start, an NMI or a vector that has a gate.
+    unsafe {
+        asm!("mfence", "lfence", options(nostack, preserves_flags));
+        write(COMMAND, ASSERT | command);
+    }
+}
+
+pub fn init_all_others() {
+    send(ALL_OTHERS | INIT);
+}
+
+/// They begin in this page, which is below 1 MiB. One that has begun does not listen to a second one.
+pub fn start_all_others(page: u64) {
+    send(ALL_OTHERS | START | page);
+}
+
+/// Not to all others at once: a CPU that is too many has no table of exceptions, and an NMI would start the
+/// machine again.
+pub fn stop_one(id: u32) {
+    send(u64::from(id) << 32 | NMI);
+}
+
+/// The CPU with this number stops to halt. Interrupts are off.
+pub fn call_one(cpu: usize) {
+    let sent = &cpu::this().sent;
+    let count = sent.load(Relaxed) + 1;
+    sent.store(count, Relaxed);
+    assert!(
+        count <= MOST_SENT.load(Relaxed),
+        "a CPU has sent {count} messages"
+    );
+    send(u64::from(CPUS[cpu].id.load(Relaxed)) << 32 | CALL);
+}
+
+/// Of all CPUs, when they do nothing any more.
+pub fn sent_count() -> u64 {
+    CPUS.iter().map(|cpu| cpu.sent.load(Relaxed)).sum()
+}
+
+pub fn nobody_asked_count() -> u64 {
+    NOBODY_ASKED.load(Relaxed)
+}
+
+/// Neither of the two controllers has marked such an interrupt as being in service, so there is
+/// nothing to end.
+#[unsafe(naked)]
+extern "C" fn nobody_asked() {
+    core::arch::naked_asm!("lock inc qword ptr [rip + {}]", "iretq", sym NOBODY_ASKED)
+}
+
+/// Moves its vectors away from those of the exceptions and masks all its lines.
+///
+/// # Safety
+/// Nothing uses it.
+unsafe fn move_old_controller() {
+    for (port, value) in [
+        (0x20, 0x11), // the next three writes to each set it up
+        (0xa0, 0x11),
+        (0x21, OLD), // vectors
+        (0xa1, OLD + 8),
+        (0x21, 0x04), // the second one is at line 2 of the first
+        (0xa1, 0x02),
+        (0x21, 0x01), // mode
+        (0xa1, 0x01),
+        (0x21, 0xff), // masks
+        (0xa1, 0xff),
+    ] {
+        // SAFETY: the caller answers for it.
+        unsafe { out8(port, value) };
+    }
+}
