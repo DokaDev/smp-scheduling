@@ -145,7 +145,7 @@ Seen in the test kernel, with mistakes put in on purpose, without KVM:
 What follows for tests:
 
 - Look at the time. Each try has a limit of its own, below the longest halt. To see a halt beside a ready task it has to be known since when the task is ready, also if it was woken through a lock or a list.
-- Or look for the mark that the loss leaves: a CPU that halts, has handled every message sent to it, and is not noted as one that has nothing to do. Nobody will call it. In a right kernel that lasts only for a moment, so one has to look again after a while. Read from the code, not tried yet.
+- Or look for the mark that the loss leaves: a CPU that halts, has handled every message sent to it, and is not noted as one that has nothing to do. Nobody will call it. In a right kernel that lasts only for a moment, so one has to look again after a while. Tried in the kernel here: when the last task of a try has ended, its CPU looks at each other one for up to 0.5 s. In 4,792 tries of right kernels there was none. Two mistakes that no other try had noticed were found by it, without KVM: a call left out when the timer also ends the turn, in 11 and 10 tries of two runs, and only one CPU called where several had to be, in 3 and 5. In a third run, with fewer ways, the first one never had an effect, and the second one was found in one of two boots.
 - Conclusion: a tick on CPUs that halt makes such a loss shorter, and harder to find.
 
 None of the places read in other kernels says that it is there against lost messages. Three that limit a halt, or seem to:

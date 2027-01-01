@@ -105,7 +105,7 @@ The host is itself a guest of an outer host.
 
 ## Tried
 
-With KVM on an AMD CPU, 2027-01-01. The kernel runs in a virtual machine, and that one runs in another virtual machine. 8 CPUs. Two clocks are compared by 30 questions and answers, which give a limit on both sides, 90 to 150 ns apart.
+With KVM on an AMD CPU, 2027-01-01. The kernel runs in a virtual machine, and that one runs in another virtual machine. 8 CPUs, unless something else is said. Two clocks are compared by 30 questions and answers, which give a limit on both sides, 90 to 150 ns apart.
 
 **One clock ahead.** One boot, 2,000 rounds. In each, all CPUs halted for 1 ms and were then compared with the first one. In 1,981 rounds no clock was ahead of the middle one by 500 ns or more. In 4 rounds one was ahead by more than 2 us, and none was ever behind by that much. That CPU was then compared with all others three times:
 
@@ -132,7 +132,7 @@ In the first case another one was ahead by 0.3 us itself, and still was after th
 - KVM's timer goes by the clock of the computer underneath. So this shows that the counter follows that clock, not that both are right.
 - Some windows were much longer than 1 ms, because the CPU was away. Clock and timer say the same there: in eight of the longest, of 18 to 23 ms, they differ by 1 us at most. So the time away is part of the block.
 
-**The rate of the clock.** At the start the kernel counts the steps of the counter and of its own timer while the interval timer, which has a known rate, runs for 50 ms. It took the result if the two fitted each other. That does not notice if the CPU was away when the 50 ms were over: then both are too high by the same factor, and every time after that is given too short.
+**The rate of the clock.** At the start the kernel counts the steps of the counter and of its own timer while the interval timer, which has a known rate, runs for 50 ms. At first it took the result if the two fitted each other. That does not notice if the CPU was away when the 50 ms were over: then both are too high by the same factor, and every time after that is given too short.
 
 | Good boots of this kernel | Rate more than 1 % above the median | Highest |
 |---|---|---|
@@ -140,5 +140,18 @@ In the first case another one was ahead by 0.3 us itself, and still was after th
 | without KVM, 175 | 10 | 16.5 % |
 
 - All tries in these boots were as expected, also in the one with 16.5 %. With KVM one boot of the kernel of smp-locks was 5 % too high. It was not one of those that measured.
-- So two measurements in a row have to agree in their steps, not only in the ratio of the two clocks. Until that is in, nothing is measured.
+- Two measurements in a row that agree in their steps are not enough either. Without KVM, with 3 real CPUs for 8, both were 3.8 % too high once.
 - The boots that measured in [smp-locks](https://github.com/DokaDev/smp-locks) lie within 0.04 % of their median.
+
+So now each measurement has bounds. The counter is read before and after the start, and before and after each look at the interval timer. The 50 ms are at least as long as from after the start to before the last look that found it running, and at most as long as from before the start to after the first look that found it at its end. The middle of the two counts, from the first measurement whose bounds are at most 0.1 % apart.
+
+| 8 CPUs | Measurements | Bounds at most 0.1 % apart | The middle of those is off by at most |
+|---|---|---|---|
+| with KVM | 60 in one boot | 54, the closest 0.06 % | 0.018 % |
+| without KVM | 260 in two boots | 206 | 0.035 % |
+| without KVM, 3 real CPUs for 8 | 400 in two boots | 135 | 0.038 % |
+
+- "Off" is from the one rate that lies within the bounds of all measurements of a boot. There was one in each of the five boots.
+- With KVM the limit cannot be 0.05 %: one reading takes too long there.
+- In 48 boots of the kernel with this rule it took 1 to 3 measurements. At the end of a boot the rate is measured once more: 31 of them got that far, and both were at most 0.023 % apart.
+- With the CPU held for 2 ms on purpose at the end of three of four measurements, two that agree gave a rate 4 % too high, at the start and at the end, and the boot looked good. The bounds gave the right rate after 4.
