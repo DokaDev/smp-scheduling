@@ -11,7 +11,6 @@ mod cpu;
 mod exceptions;
 mod known;
 mod memory;
-mod queue;
 mod report;
 mod run;
 mod segments;

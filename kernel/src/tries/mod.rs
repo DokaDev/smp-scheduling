@@ -2,6 +2,7 @@
 //! What docs/plan.md wants to see tried in the machine.
 
 mod registers;
+mod wakeups;
 
 use crate::{apic, cpu, wake};
 
@@ -44,6 +45,7 @@ pub fn all() -> bool {
         ended: cpu::now(),
     };
     registers::all(&mut tries);
+    wakeups::all(&mut tries);
     println!("TRIES {} as_expected={}", tries.made, tries.as_expected);
     tries.made == tries.as_expected
 }

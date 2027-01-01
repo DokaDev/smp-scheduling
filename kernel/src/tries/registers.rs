@@ -3,7 +3,9 @@
 //! one again. Nothing but the switch or the interrupt lies in between: a function that calls the switch
 //! has some of the registers on its stack, and would bring them back itself.
 
-use core::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
+
+use smp_scheduling::way::OneQueue;
 
 use super::{LIMIT_US, Tries, counts};
 use crate::known::{self, ALL, FLAGS};
@@ -21,38 +23,53 @@ pub fn all(tries: &mut Tries) {
     }
 }
 
-/// With more tasks than CPUs there is always one that waits, so nobody stays where it is.
-fn has_to_move(cpus: usize, tasks: usize) -> bool {
-    cpus > 1 && tasks > cpus
+/// With more tasks than CPUs there is always one that waits. Then all go on until each of them has lost
+/// the CPU so often: one that finds nobody in the queue keeps it, and shows nothing.
+fn least(cpus: usize, tasks: usize, times: u64) -> u64 {
+    if tasks > cpus { times } else { 0 }
+}
+
+fn changed<const LEN: usize>(values: &[u64; LEN], found: &[u64; LEN]) -> u64 {
+    values.iter().zip(found).filter(|(a, b)| a != b).count() as u64
 }
 
 fn giving_up(tries: &mut Tries, cpus: usize, tasks: usize) {
     const ROUNDS: u64 = 1000;
 
+    let least = least(cpus, tasks, ROUNDS);
     let [wrong, compared] = [const { AtomicU64::new(0) }; 2];
-    let ran = tasks::on(cpus, tasks, "giving_up", LIMIT_US, NO_END, &|task| {
-        for round in 0..ROUNDS {
+    let done = AtomicUsize::new(0);
+    let ran = tasks::on::<OneQueue>(cpus, tasks, "giving_up", LIMIT_US, NO_END, &|task| {
+        let mut own = 0;
+        let mut round = 0;
+        let mut is_done = false;
+        while done.load(Relaxed) < tasks {
+            round += 1;
             let values = known::values(task as u64, round);
             let mut found = [0; 6];
             let mut switched = false;
             // SAFETY: `over_call` calls `switch` with both, once, and comes back at the next turn.
             unsafe {
-                tasks::give_up_by(|save, load| {
+                tasks::give_up_by::<OneQueue>(|save, load| {
                     known::over_call(&values, &mut found, switch, save, load);
                     switched = true;
                 });
             }
             if switched {
-                compared.fetch_add(1, Relaxed);
-                let changed = values.iter().zip(found).filter(|(a, b)| **a != *b).count();
-                wrong.fetch_add(changed as u64, Relaxed);
+                own += 1;
+                wrong.fetch_add(changed(&values, &found), Relaxed);
             }
             // Once more in the ordinary way. What lies on the stack has to be there afterwards.
             let on_stack = core::hint::black_box(values);
-            tasks::give_up();
+            tasks::give_up::<OneQueue>();
             let same = core::hint::black_box(&on_stack) == &known::values(task as u64, round);
             wrong.fetch_add(u64::from(!same), Relaxed);
+            if !is_done && round >= ROUNDS && own >= least {
+                is_done = true;
+                done.fetch_add(1, Relaxed);
+            }
         }
+        compared.fetch_add(own, Relaxed);
     });
     let [wrong, compared] = [wrong, compared].map(AtomicU64::into_inner);
     print!(
@@ -62,24 +79,28 @@ fn giving_up(tries: &mut Tries, cpus: usize, tasks: usize) {
     );
     tries.ends(
         ran.ended == tasks
-            && ran.turns >= tasks as u64 * ROUNDS * 2
-            && (compared > 0 || tasks <= cpus)
-            && (ran.least_moves > 0 || !has_to_move(cpus, tasks))
+            && compared >= least * tasks as u64
+            && (ran.moves > 0 || cpus == 1 || tasks <= cpus)
             && wrong == 0,
     );
 }
 
 fn cut_off(tries: &mut Tries, cpus: usize, tasks: usize) {
     const TURN_US: u64 = 50;
-    const ROUNDS: u64 = 20;
+    const CUTS: u64 = 10;
     /// Of the loop of two instructions in which a task is cut off: longer than a turn.
     const LOOPS: u64 = 200_000;
     const RCX: usize = 1;
     const FLAGS_PLACE: usize = ALL.len() - 1;
 
+    let least = least(cpus, tasks, CUTS);
     let wrong = AtomicU64::new(0);
-    let ran = tasks::on(cpus, tasks, "cut_off", LIMIT_US, TURN_US, &|task| {
-        for round in 0..ROUNDS {
+    let done = AtomicUsize::new(0);
+    let ran = tasks::on::<OneQueue>(cpus, tasks, "cut_off", LIMIT_US, TURN_US, &|task| {
+        let mut round = 0;
+        let mut is_done = false;
+        while done.load(Relaxed) < tasks {
+            round += 1;
             let mut values: [u64; ALL.len()] = known::values(task as u64, round);
             values[RCX] = LOOPS;
             // Bit 1 is always set, and bit 9 lets interrupts in.
@@ -88,22 +109,24 @@ fn cut_off(tries: &mut Tries, cpus: usize, tasks: usize) {
             known::over_time(&values, &mut found);
             values[0] = values[0].wrapping_add(LOOPS);
             values[RCX] = 0;
-            let changed = values.iter().zip(found).filter(|(a, b)| **a != *b).count();
-            if changed > 0 {
-                wrong.fetch_add(changed as u64, Relaxed);
+            wrong.fetch_add(changed(&values, &found), Relaxed);
+            if !is_done && round >= CUTS && tasks::cuts_of(task) >= least {
+                is_done = true;
+                done.fetch_add(1, Relaxed);
             }
         }
     });
     let wrong = wrong.into_inner();
     print!(
-        "REGISTERS how=cut_off cpus={cpus} tasks={tasks} ended={} cuts={} moves={} least_moves={} \
-         wrong={wrong}",
-        ran.ended, ran.cuts, ran.moves, ran.least_moves
+        "REGISTERS how=cut_off cpus={cpus} tasks={tasks} ended={} cuts={} went_on={} moves={} \
+         least_moves={} wrong={wrong}",
+        ran.ended, ran.cuts, ran.went_on, ran.moves, ran.least_moves
     );
     tries.ends(
         ran.ended == tasks
-            && (ran.cuts >= tasks as u64 || tasks <= cpus)
-            && (ran.least_moves > 0 || !has_to_move(cpus, tasks))
+            && ran.cuts >= least * tasks as u64
+            && (ran.moves > 0 || cpus == 1 || tasks <= cpus)
+            && !ran.cut_too_early
             && wrong == 0,
     );
 }

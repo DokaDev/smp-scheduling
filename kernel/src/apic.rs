@@ -11,10 +11,10 @@ use core::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use crate::cpu::{self, CPUS, MOST, read, write};
 use crate::exceptions::{interrupt_entry, set_handler};
 use crate::machine::{self, out8};
-use crate::{report, tasks};
+use crate::report;
 
 /// Vectors. The old controller gets 0x20 to 0x2f.
-const TIMER: u64 = 0x40;
+pub const TIMER: u64 = 0x40;
 const CALL: u64 = 0x41;
 const SPURIOUS: u64 = 0xff;
 const OLD: u8 = 0x20;
@@ -54,7 +54,7 @@ static MOST_SENT: AtomicU64 = AtomicU64::new(200_000 / MOST as u64);
 /// How often an interrupt came that nobody asked for: from the old controller or the spurious one.
 static NOBODY_ASKED: AtomicU64 = AtomicU64::new(0);
 
-interrupt_entry!(timer_entry, timer);
+interrupt_entry!(timer_entry, timer_without_tasks);
 interrupt_entry!(call_entry, call);
 
 /// Of the first CPU, before the others start. Interrupts stay off.
@@ -66,7 +66,7 @@ pub fn start() {
     for vector in [SPURIOUS, u64::from(OLD) + 7, u64::from(OLD) + 15] {
         set_handler(vector, nobody_asked);
     }
-    set_handler(TIMER, timer_entry);
+    handle_timer_without_tasks();
     set_handler(CALL, call_entry);
     // SAFETY: nothing else uses the old controller, interrupts are off, and the two vectors at which it
     // can still raise its line 7 with all lines masked have gates.
@@ -149,7 +149,9 @@ pub fn stop_timer() {
     unsafe { write(INITIAL_COUNT, 0) };
 }
 
-extern "C" fn timer(rip: u64) {
+/// What every handler of the timer does first. `rip` is where it came. Returns the time, and the end of
+/// the time that the run may take, if this CPU takes part in one.
+pub fn timer_came(rip: u64) -> Option<(u64, u64)> {
     let own = cpu::this();
     let now = cpu::now();
     end_of_interrupt();
@@ -157,13 +159,23 @@ extern "C" fn timer(rip: u64) {
     own.timer_set.store(0, Relaxed);
     let deadline = own.deadline.load(Relaxed);
     if deadline == 0 {
-        return;
+        return None;
     }
     if now >= deadline {
         report::too_long(rip);
     }
-    // May come back later, and on another CPU.
-    tasks::timer(now);
+    Some((now, deadline))
+}
+
+extern "C" fn timer_without_tasks(rip: u64) {
+    if let Some((_, deadline)) = timer_came(rip) {
+        set_timer(deadline);
+    }
+}
+
+/// As long as there are tasks, tasks.rs has its own handler. Called while nobody has set a timer.
+pub fn handle_timer_without_tasks() {
+    set_handler(TIMER, timer_entry);
 }
 
 /// Only ends the halt. The CPU then looks for what it is called for.

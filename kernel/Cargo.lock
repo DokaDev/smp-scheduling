@@ -7,8 +7,16 @@ name = "kernel"
 version = "0.1.0"
 dependencies = [
  "smp-locks",
+ "smp-scheduling",
 ]
 
 [[package]]
 name = "smp-locks"
 version = "0.1.0"
+
+[[package]]
+name = "smp-scheduling"
+version = "0.1.0"
+dependencies = [
+ "smp-locks",
+]

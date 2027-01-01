@@ -9,6 +9,7 @@ publish = false
 
 [dependencies]
 smp-locks = { path = "../smp-locks" }
+smp-scheduling = { path = ".." }
 
 [features]
 # Only wakes the CPUs and lets each say what it is.
