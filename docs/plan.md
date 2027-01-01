@@ -17,7 +17,9 @@
 | evening out | a queue for each CPU | each CPU compares from time to time |
 | both | a queue for each CPU | the last two together |
 
-With taking: one task or half of them, the one that has waited longest or the one that came last, from the longest queue or from the next one that has any.
+With taking: one task or half of them, the one that has waited longest or the one that came last, from the longest queue or from the next one that has any. With and without the rule that a task that was taken is not taken again before it has run. All [kernels that were read](existing-kernels.md) take one task, none takes half.
+
+The queues are behind locks. The list with two ends [without a lock](papers.md#taking-work-from-another-cpu) is left out: its owner goes on with what came last, here the one that has waited longest runs next.
 
 Where a woken task goes: where it ran last, to the CPU that wakes it, or to one that has nothing to do and only otherwise where it ran last.
 
@@ -60,6 +62,7 @@ What is expected to go wrong has to go wrong at least once. What damages a stack
 
 - The library in the explorer: small cases with 2 and 3 CPUs, all orders. Each order of memory in it is made weaker by one step, one at a time.
 - The rules above after each step of long random sequences, against a second, slow version written from the rules.
+- In the kernel, from time to time and from outside: no CPU is halted while a task is ready that it could run. For a moment that is allowed, so it counts only if it stays.
 - Every run of the kernel with KVM and without it, with 1, 2, 3, 4 and 8 CPUs. Each has a limit in time, and what does not end is named.
 - Mistakes are put in on purpose, one at a time, to see who notices.
 
@@ -70,12 +73,12 @@ KVM, with nothing else running, several boots.
 | What | How |
 |---|---|
 | a task gives up | with 1, 2, 4 and 8 CPUs, one queue and own queues |
-| a task wakes another one | from the call until the other one runs: on the same CPU, on one that has halted, on one that looks in a loop, on one that is busy |
+| a task wakes another one | from the call until the other one runs: on the same CPU, on one that has halted for 50 µs and for 5 ms, on one that looks in a loop, on one that is busy |
 | a message to another CPU | what the sender pays, and when it arrives |
 | work that comes unevenly | many tasks of different length, started on one CPU. Time until all are done, against the best possible, for each way |
 | shares | 3 tasks on 2 CPUs, 9 on 8, after 0.1 and 1 s |
 | a task moves to another CPU | time for its next pass over 4 KiB to 4 MiB |
-| loop or sleep | work behind the lock from 0.1 µs to 1 ms, 2 to 32 tasks. Turns in a second, and the CPU time that the waiting takes |
+| loop or sleep | work behind the lock from 0.1 µs to 1 ms, 2 to 32 tasks. Sleep at once, only loop, loop for as long as half a switch, one or two take and then sleep. Turns in a second, and the CPU time that the waiting takes |
 | fewer real CPUs than the machine has | the rows about waking, loop or sleep, and uneven work |
 
 Messages between CPUs are sent in fixed numbers. CPUs that have nothing to do halt, except where looking in a loop is what is measured.
