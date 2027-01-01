@@ -118,15 +118,27 @@ With KVM on an AMD CPU, 2027-01-01. The kernel runs in a virtual machine, and th
 
 In the first case another one was ahead by 0.3 us itself, and still was after that.
 
-- That is what follows from the steps above for a lead. Four cases in one boot, and why it came about was not seen.
+- That is what follows from the steps above for a lead. Four cases in one boot, and why it came about was not seen. A halt shorter than the lead was not tried: it should take away only a part.
 - A clock that seems to be behind the first one can also mean that the first one is ahead. Only a comparison with the others tells which.
 
-**One clock against the timer of the same CPU.** Four boots, windows of 1 ms. One reading of both takes 7 to 14 us here, so differences much below 1 % cannot be told.
+**One clock against the timer of the same CPU.** Four boots, windows of 1 ms. Three of them did not get further than these windows, because of a mistake in the other part of the test. One reading of both mostly takes 7 to 14 us here, once it was 65, so differences much below 1 % cannot be told.
 
 | CPUs that run | Windows | Differ by less than 1 % | By 1 to 10 % | By more |
 |---|---|---|---|---|
 | 1 | 8,000 | 8,000 | 0 | 0 |
 | 8 | 64,000 | 63,977 | 23 | 0 |
 
-- The largest difference was 75 us. Where the 23 come from was not looked at.
+- The largest difference was 75 us. Where the 23 come from was not looked at. Long readings would do it.
+- KVM's timer goes by the clock of the computer underneath. So this shows that the counter follows that clock, not that both are right.
 - Some windows were much longer than 1 ms, because the CPU was away. Clock and timer say the same there: in eight of the longest, of 18 to 23 ms, they differ by 1 us at most. So the time away is part of the block.
+
+**The rate of the clock.** At the start the kernel counts the steps of the counter and of its own timer while the interval timer, which has a known rate, runs for 50 ms. It took the result if the two fitted each other. That does not notice if the CPU was away when the 50 ms were over: then both are too high by the same factor, and every time after that is given too short.
+
+| Good boots of this kernel | Rate more than 1 % above the median | Highest |
+|---|---|---|
+| with KVM, 162 | 0 | 0.14 % |
+| without KVM, 175 | 10 | 16.5 % |
+
+- All tries in these boots were as expected, also in the one with 16.5 %. With KVM one boot of the kernel of smp-locks was 5 % too high. It was not one of those that measured.
+- So two measurements in a row have to agree in their steps, not only in the ratio of the two clocks. Until that is in, nothing is measured.
+- The boots that measured in [smp-locks](https://github.com/DokaDev/smp-locks) lie within 0.04 % of their median.
