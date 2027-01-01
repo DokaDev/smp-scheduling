@@ -16,10 +16,13 @@ Each one counts for the first test that noticed it, in this order:
 What this does not say:
 
 - How many of the 101 the explorer of all orders would notice too. It was asked only if nobody else had noticed.
-- Anything about orders of memory that are too weak. The explorer makes 20 of them weaker in each of its runs, and all 20 go wrong.
+- Anything about the cases that take long, and about the ways that take half of the tasks or the newest one: the script leaves both out of the explorer. The comparison has these ways. For mistakes in the waiting and in the locks the explorer runs only the parts that use them.
+- Anything about orders of memory that are too weak. The explorer makes 20 of them weaker in each of its runs, and all 20 go wrong. Two it does not make weaker, `orders()` in `tests/explorer/cases.rs` says why.
 - That there are no others. These are the ones that somebody thought of, 89 of them in the scheduler.
 
-At commit 399256e nobody noticed 111 and 121. Since then there is a test for each. Both need two CPUs at the same moment, which the comparison does not have, and none of the cases of the explorer that ran had it.
+At commit 399256e nobody noticed 111 and 121. Since then there is a test for each. 121 needs two CPUs at the same moment, which the comparison does not have. 111 needs two CPUs that have halted while a third one moves three tasks or more, and the sequences of the comparison did not come to that. None of the cases of the explorer that ran noticed either of them.
+
+"Does not end" (5, 60, 63): the comparison used up 90 s of processor time. Without a mistake nothing took more than 18 s.
 
 In the tables, `one-queue-1-4` is the comparison with one queue, 1 CPU and 4 tasks. The ways have the names of the [plan](plan.md).
 
