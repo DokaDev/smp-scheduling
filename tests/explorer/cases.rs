@@ -74,9 +74,29 @@ pub struct Part {
 
 /// Two accesses to the registers of a task that nothing orders.
 const TWO_ON_ONE_STACK: &str = "nothing orders that and another access";
-const STUCK: &str = "nobody can go on";
-/// The same, and the first CPU waits for the second one in the library.
+/// Nobody can go on, and the first CPU waits for the second one in the library.
 const IN_A_CIRCLE: &str = "nobody can go on: CPU 0 waits at src/scheduler.rs";
+
+/// Three loops of `machine`: a CPU has halted, runs a task that keeps it, or wants a lock.
+const HALTED: &str = "while message.compare_exchange(1, 0";
+const KEPT: &str = "while self.there.load(Relaxed) < count";
+const WANTS_LOCK: &str = "while self.0.compare_exchange(0, 1";
+
+/// Nobody can go on, and each of the two CPUs waits in this loop.
+fn stuck(loops: [&str; 2]) -> &'static str {
+    let at = loops.map(|text| {
+        let mut lines = include_str!("machine.rs").lines();
+        let line = lines.position(|line| line.contains(text));
+        // It waits in the next line.
+        line.expect("a loop of `machine`") + 2
+    });
+    let file = "tests/explorer/machine.rs";
+    let text = format!(
+        "nobody can go on: CPU 0 waits at {file}:{}, CPU 1 waits at {file}:{}",
+        at[0], at[1]
+    );
+    text.leak()
+}
 
 fn named(name: &'static str, make: impl Fn() -> Box<dyn Case> + Send + Sync + 'static) -> Named {
     Named {
@@ -275,7 +295,9 @@ fn evening_out<W: Way, const TASKS: usize>() -> Vec<Named> {
     cases.map(Named::only_x86).collect()
 }
 
-/// A few with each form, for the orders in the source.
+/// A few with each form, for the orders in the source. Two are not among them, those of `timed`: as long
+/// as nobody else wakes a task that sleeps until a time, the wakeup orders the same, and otherwise the
+/// search ends at the assertion.
 fn orders() -> Vec<Named> {
     const GIVE_UP: [Steps; 2] = [&[GiveUp], &[GiveUp]];
     const WAKES: [Steps; 2] = [&[Sleep, Get], &[Give, Wake(0)]];
@@ -560,11 +582,12 @@ pub fn parts() -> Vec<Part> {
         part(
             "wrong",
             vec![
+                // Task 0 is in the list, and nobody looks there any more.
                 tasks::<OneQueue, 2, 2>(
                     "look, then note",
                     [&[Wait(LookThenNote)], &[SetAndWakeAll]],
                 )
-                .wrong(STUCK),
+                .wrong(stuck([HALTED, HALTED])),
                 tasks::<NothingWaitsForLeft, 2, 2>(
                     "give up, left not looked at",
                     [&[GiveUp], &[GiveUp]],
@@ -587,24 +610,31 @@ pub fn parts() -> Vec<Part> {
                     [&[SleepUntil(1), SleepUntil(2)], &[Wake(0)]],
                 )
                 .wrong("is still in a list of times"),
+                tasks::<OneQueue, 2, 2>(
+                    "until a time, woken by somebody else, ends",
+                    [&[SleepUntil(1)], &[Wake(0)]],
+                )
+                .wrong("is still in a list of times"),
+                // In this one and the next two a task is ready, and the CPU that could run it has halted.
+                // The other CPU runs a task that waits until that one has run.
                 tasks::<NotesTooLate, 2, 2>("notes after the last look", NO_CPU_TO_SPARE)
-                    .wrong(STUCK),
+                    .wrong(stuck([HALTED, KEPT])),
                 tasks::<TakingNotesTooLate, 2, 2>(
                     "taking, notes after the last look",
                     NO_CPU_TO_SPARE,
                 )
-                .wrong(STUCK),
+                .wrong(stuck([KEPT, HALTED])),
                 spread::<Fixed, 2, 3>(
                     "fixed, a CPU to spare",
                     [&[Wake(2), LoopUntil(1)], &[], &[Sleep, Set]],
                 )
-                .wrong(STUCK),
+                .wrong(stuck([KEPT, HALTED])),
                 spread::<EveningOutBothLocked, 2, 2>(
                     "both locks held, take from each other",
                     [&[GiveUp], &[GiveUp]],
                 )
                 .only_x86()
-                .wrong(STUCK),
+                .wrong(stuck([WANTS_LOCK, WANTS_LOCK])),
             ],
         ),
     ]
