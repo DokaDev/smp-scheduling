@@ -9,15 +9,51 @@ Retrieved 2027-01-01. Read means: the sections named here. Numbers are those of 
 | Ousterhout 1982, Scheduling Techniques for Concurrent Systems | no, no copy was found. Only as cited by Karlin and others |
 | [Karlin, Li, Manasse, Owicki 1991](https://www.cs.princeton.edu/techreports/1991/319.pdf), Empirical Studies of Competitive Spinning for Shared-Memory Multiprocessors | the report of March 1991, not the later print. In part: without § 2.5 and most of § 3 |
 | [Squillante and Lazowska 1993](https://doi.org/10.1109/71.207589), Using Processor-Cache Affinity Information in Shared-Memory Multiprocessor Scheduling | no, no copy could be fetched. Only as cited by Torrellas and others |
+| [Anderson, Lazowska, Levy 1989](https://homes.cs.washington.edu/~tom/pubs/thread89.html), The Performance Implications of Thread Management Alternatives for Shared-Memory Multiprocessors | only the abstract on the author's page, the paper could not be fetched |
+| [Dandamudi, report TR-95-21](https://carleton.ca/scs/wp-content/uploads/sites/260/TR-95-21.pdf), Reducing Contention for Run Queue in Shared-Memory Multiprocessor Systems | § 1 to § 4.3 |
 | [Torrellas, Tucker, Gupta 1995](https://courses.grainger.illinois.edu/CS533/sp2023/reading_list/10e.pdf), Evaluating the Performance of Cache-Affinity Scheduling in Shared-Memory Multiprocessors | in part: § 1 to § 5.2, the beginning of § 5.3, § 6. The copy has no date, the year is from a citation |
+| [Arora, Blumofe, Plaxton 1998](https://people.cs.umass.edu/~emery/classes/cmpsci691s-fall2004/papers/arora98thread.pdf), Thread Scheduling for Multiprogrammed Multiprocessors | § 1, the beginning of § 2, § 3.1, § 5, § 6. Not the proofs |
 | [Blumofe and Leiserson 1999](https://cs.utexas.edu/~venkatar/sys_perf_analysis/ws_theory.pdf), Scheduling Multithreaded Computations by Work Stealing | § 1, § 4 without the proofs, § 7 |
+| [Kravetz, Franke, Nagar, Ravindran 2001](https://www.kernel.org/doc/ols/2001/elss.pdf), Enhancing Linux Scheduler Scalability | yes. The section with the results is missing in this copy |
 | [Franke, Russell, Kirkwood 2002](https://www.kernel.org/doc/ols/2002/ols2002-pages-479-495.pdf), Fuss, Futexes and Furwocks | yes, without the earlier designs in § 3 |
 | [Chase and Lev 2005](https://www.dre.vanderbilt.edu/~schmidt/PDF/work-stealing-dequeue.pdf), Dynamic Circular Work-Stealing Deque | § 1, § 2.1, § 5, § 6 |
 | [Drepper 2011](https://www.akkadia.org/drepper/futex.pdf), Futexes Are Tricky | § 1 to § 8 |
 | [Lê, Pop, Cohen, Zappa Nardelli 2013](https://fzn.fr/readings/ppopp13.pdf), Correct and Efficient Work-Stealing for Weak Memory Models | § 1, § 2, § 5, § 6. Not the proof |
 | [Ding, Gibbons, Kozuch, Shan 2014](https://cs.hofstra.edu/~jshan/papers/gleaner.pdf), Gleaner: Mitigating the Blocked-Waiter Wakeup Problem for Virtualized Multicore Applications | § 1 to § 4, parts of § 5 and § 7 |
 | [Lozi and others 2016](https://people.ece.ubc.ca/sasha/papers/eurosys16-final29.pdf), The Linux Scheduler: a Decade of Wasted Cores | yes, without § 4.2 and § 6 |
+| [Prekas, Kogias, Bugnion 2017](https://marioskogias.github.io/docs/zygos.pdf), ZygOS: Achieving Low Tail Latency for Microsecond-scale Networked Tasks | § 2.3, § 3.2, § 3.4, § 4.1, § 4.2, § 4.4, § 4.5, § 6, § 7 |
 | Bouron and others 2018, The Battle of the Schedulers: FreeBSD ULE vs. Linux CFS | no, the site asks for a login |
+
+## One queue, or one for each CPU
+
+**One queue shares best, as long as its lock costs nothing.** Dandamudi and Prekas and others both show that by calculation or simulation, for tasks that come at random times, are put into a fixed queue and are not taken from there:
+
+- With a queue for each CPU some CPUs have nothing to do while tasks wait elsewhere. That gets worse with the load, and with tasks that run for very different times (Dandamudi § 2, Prekas and others § 2.3).
+- When the one queue becomes the limit (Dandamudi § 2, table 1): if an access to it takes more than 1/(2P − 1) of the time a task runs, with P CPUs. That is 6.7 % for 8 CPUs, 3.2 % for 16, 0.8 % for 64. It holds for tasks that run to their end. With turns the limit comes earlier, because each cut off task goes back into the queue.
+
+**What was measured** by Prekas and others: 16 logical CPUs, requests from a network, a database with 33 µs for each request on average (§ 6.3, table 1). The time is the one that 99 of 100 requests stay below.
+
+| | Requests per second with at most 1000 µs | Time at 75 % of that load |
+|---|---|---|
+| Linux | 211 000 | 335 µs |
+| a queue for each CPU, nothing is taken | 267 000 | 530 µs |
+| a queue for each CPU, who has nothing takes from others | 344 000 | 279 µs |
+
+- The second and the third are systems of the same kind, without the network code of Linux. So the two lines can be compared with each other, and Linux only with care.
+- Linux by itself, with all CPUs at one set of connections or each at its own: with long enough requests the first carried more load within the same time limit (§ 3.4, figure 3).
+- At most a third of the requests were taken by another CPU, at medium load. With little load and with full load almost none (§ 6.1, figure 8).
+- With messages between CPUs it was more, and the longest times became shorter. They need the message because what has arrived at a busy CPU is not in its queue yet (§ 4.5). Conclusion: where the one who wakes puts the task into the queue itself, this reason does not exist.
+
+**Linux 2.4** had one queue, and went through all of it with the lock held. Kravetz and others 2001:
+
+- They cite a measurement with 32 CPUs in which the lock of the queue was contended in up to 75 % (§ 1).
+- A queue sorted by importance, still one lock: better with many tasks, not enough with more CPUs, and worse than before with few tasks (§ 5).
+- A queue for each CPU, each choice still compares with the best of all others: better in their tests. The numbers are missing in the copy. The [page of the project](https://lse.sourceforge.net/scheduling/mq1.html), of which only the section on limits was read, says itself that looking at all CPUs each time will not go on working with more of them.
+- A queue for each CPU without looking at the others: the lengths ran far apart while a kernel was built on 4 CPUs (§ 4, figure 1).
+
+Anderson and others 1989 say in their abstract that data for each CPU raises the throughput, and in some cases saves the lock.
+
+Conclusion: no measurement was found that changes only the number of queues and leaves all else as it was. A fixed queue against a shared one was measured by Torrellas and others, [below](#staying-where-the-cache-is).
 
 ## Sleep at once, or look in a loop first
 
@@ -111,7 +147,8 @@ Conclusion: the rule that no CPU may have nothing to do while a task waits can b
 - **Why take rather than hand out**: as long as all have work, nothing moves. Who hands out always moves something (§ 1).
 - Their rules (§ 4): each CPU has a list with two ends. It puts on and takes off at the bottom, others take from the top, where the oldest lies. Who has nothing picks another CPU at random, and again if that one has nothing either.
 - What they prove: the time expected is at most the work divided by the number of CPUs, plus a constant times the longest chain of steps that depend on each other. Conclusion: that holds for one calculation that splits itself up, not for tasks that belong to different programs, are cut off by a timer and sleep.
-- **Without a lock**, Chase and Lev 2005: an array used in a circle that is replaced by a larger one when it is full, and two counters. The upper one only grows, so it needs no second number against ABA (§ 2). Taking from another CPU is one compare and exchange. The owner needs one only for the last element (so Lê and others § 2). About as fast as the older form with a fixed array, 16 CPUs, and that one sometimes overflowed (§ 5).
+- Arora and others 1998 prove the same for a program that does not always have all CPUs, because something else runs as well (§ 1). For that nobody may hold a lock when the CPU is taken from him, and who finds nothing gives up the CPU before he tries again. If one of the two is left out, it becomes much slower as soon as there are fewer CPUs than workers. That was measured in another paper, which was not read.
+- **Without a lock**, Chase and Lev 2005: an array used in a circle that is replaced by a larger one when it is full, and two counters. The upper one only grows, so it needs no second number against ABA (§ 2). Taking from another CPU is one compare and exchange. The owner needs one only for the last element (so Lê and others § 2). About as fast as the form of Arora and others with a fixed array, 16 CPUs, and that one sometimes overflowed (§ 5).
 
 **Its orders**, Lê and others 2013 (§ 2, figure 1):
 
