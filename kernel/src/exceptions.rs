@@ -114,9 +114,9 @@ pub fn is_before_count(rip: u64) -> bool {
 /// An entry for an interrupt. `handler` gets the address of the instruction that would have been next,
 /// and runs with interrupts off on the stack of what it interrupts, unless the gate names another one.
 macro_rules! interrupt_entry {
-    ($entry:ident $(<$way:ident: $bound:path>)?, $handler:path) => {
+    ($entry:ident, $handler:path) => {
         #[unsafe(naked)]
-        extern "C" fn $entry$(<$way: $bound>)?() {
+        extern "C" fn $entry() {
             // 5 words from the CPU and 9 from here: aligned to 16, as a call needs it.
             core::arch::naked_asm!(
                 "push rax",

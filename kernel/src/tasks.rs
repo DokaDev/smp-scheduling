@@ -28,7 +28,6 @@ use smp_scheduling::way::{
 use smp_scheduling::{Calls, Here, Next, Place, Scheduler, Why};
 
 use crate::cpu::{self, CPUS, Cpu, InterruptsOff, MOST, Wait};
-use crate::exceptions::{interrupt_entry, set_handler};
 use crate::stacks::Stack;
 use crate::switch::{first, switch};
 use crate::{apic, report, run};
@@ -519,7 +518,7 @@ fn begin<W: Sharing>(
     if W::IS_WATCHED && HALTED_BESIDE_WORK.load(Relaxed) == NOT_LOOKED {
         HALTED_BESIDE_WORK.store(0, Relaxed);
     }
-    set_handler(apic::TIMER, timer_entry::<W>);
+    apic::handle_timer(timer::<W>);
     const ALL: [usize; MOST] = {
         let mut all = [0; MOST];
         let mut number = 0;
@@ -865,7 +864,17 @@ fn timer_at_the_latest(cpu: &Cpu, time: u64) {
     }
 }
 
-interrupt_entry!(timer_entry<W: Sharing>, timer::<W>);
+/// For a report: whose time the timer of this CPU was set to.
+pub fn who_asked_for(time: u64) -> &'static str {
+    let cpu = cpu::this();
+    if time == cpu.tasks.next_interrupt.load(Relaxed) {
+        "an interrupt of a try"
+    } else if time == cpu.deadline.load(Relaxed) {
+        "the end of the run"
+    } else {
+        "the library"
+    }
+}
 
 /// The end of the interrupt was told to the controller before the switch: the next task runs outside of
 /// this interrupt.

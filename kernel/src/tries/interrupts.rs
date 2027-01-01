@@ -131,8 +131,9 @@ pub fn until_a_time<W: Sharing>(tries: &mut Tries, cpus: usize, tasks: usize) {
 /// One CPU and one task, which sleeps. The interrupt that wakes it is steered to where the CPU has left the
 /// task and has not halted yet. It has to end the halt. If it came before and the CPU halts nevertheless,
 /// the task lies in the queue until the next interrupt, which is far away. That another one came long after
-/// it tells this from a CPU that the machine underneath took away. Any other one: the timer may come a
-/// little early and is only set again then, but the halt has ended.
+/// it tells this from a CPU that the machine underneath took away. Any other one, as the timer may come a
+/// little early and is only set again then, but the halt has ended: with a rate that was measured 0.9 % too
+/// high it was 2 ms early each time, and the wrong order did not end, as no wakeup seemed to lie.
 fn before_the_halt<W: Sharing>(tries: &mut Tries, interrupts_on: &str, lies_expected: bool) {
     /// From setting the timer to the interrupt. With 20 and KVM nearly every interrupt found the task still
     /// running, even if it slept at once.

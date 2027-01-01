@@ -6,7 +6,7 @@
 
 use core::arch::asm;
 use core::arch::x86_64::__cpuid;
-use core::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use core::sync::atomic::{AtomicPtr, AtomicU64, Ordering::Relaxed};
 
 use crate::cpu::{self, CPUS, MOST, read, write};
 use crate::exceptions::{interrupt_entry, set_handler};
@@ -57,17 +57,17 @@ const LOOKS_AFTER: u64 = 64;
 
 /// A handler that sets its own timer to a time that has passed gets the next interrupt at once, and does
 /// nothing else any more. So both have a limit, and the machine ends with a report: how often in a row that
-/// may be, and how often the timer of a CPU may come in 100 ms. In a row it can be once for each task that
-/// sleeps until a time, if they are close together: 12 were seen. The shortest time that a try sets again
-/// and again is 20 us.
-const MOST_SET_TOO_LATE: u64 = tasks::TASKS as u64;
+/// may be, and how often the timer of a CPU may come in 100 ms. In a row 12 were seen with tasks that sleep
+/// until times close together, where each can add one. The shortest time that a try sets again and again is
+/// 20 us.
+const MOST_SET_TOO_LATE: u64 = 30;
 const COUNTED_MS: u64 = 100;
 const MOST_TIMERS: u64 = COUNTED_MS * 1000 / 20;
 
 /// How often an interrupt came that nobody asked for: from the old controller or the spurious one.
 static NOBODY_ASKED: AtomicU64 = AtomicU64::new(0);
 
-interrupt_entry!(timer_entry, timer_without_tasks);
+interrupt_entry!(timer_entry, timer);
 interrupt_entry!(call_entry, call);
 
 /// Of the first CPU, before the others start. Interrupts stay off.
@@ -79,7 +79,7 @@ pub fn start() {
     for vector in [SPURIOUS, u64::from(OLD) + 7, u64::from(OLD) + 15] {
         set_handler(vector, nobody_asked);
     }
-    handle_timer_without_tasks();
+    set_handler(TIMER, timer_entry);
     set_handler(CALL, call_entry);
     // SAFETY: nothing else uses the old controller, interrupts are off, and the two vectors at which it
     // can still raise its line 7 with all lines masked have gates.
@@ -105,15 +105,39 @@ pub fn start_own() {
     }
 }
 
-/// Both rates against the interval timer, which has a known one.
+/// Both rates against the interval timer, which has a known one. It takes two in a row that fit each other:
+/// with a wrong one the timer comes too early or too late all the time.
 fn measure() {
+    /// So far apart may they be, in millionths. Without the pairs below it was 310 at most, and 9200 once.
+    const MOST_APART: u64 = 500;
+
+    let mut before = measure_once();
+    for _ in 0..5 {
+        let steps = measure_once();
+        let [one, other] = [before[0] * steps[1], steps[0] * before[1]];
+        let apart = scale(one.abs_diff(other), 1_000_000, one);
+        if apart <= MOST_APART {
+            for (to, steps) in STEPS.iter().zip(steps) {
+                to.store(steps, Relaxed);
+            }
+            let [clock, timer] = steps.map(|steps| steps / MEASURED_MS);
+            println!("RATES time_stamp_kHz={clock} timer_kHz={timer} apart_in_millionths={apart}");
+            return;
+        }
+        before = steps;
+    }
+    panic!("the rates of the time stamp counter and of the timer do not fit each other");
+}
+
+/// The steps of the time stamp counter and of the timer in 50 ms.
+fn measure_once() -> [u64; 2] {
     // SAFETY: interrupts are off, and the timer is masked while it counts.
     unsafe {
         write(TIMER_VECTOR, MASKED | TIMER);
         write(INITIAL_COUNT, u64::from(u32::MAX));
     }
-    // The machine underneath can stop the CPU between the two readings. That made one rate 0.9 % too high
-    // once. So it reads them some times, and the pair with the shortest time around it counts.
+    // The machine underneath can stop the CPU between the two readings. So it reads them some times, and
+    // the pair with the shortest time around it counts.
     let clock = || {
         let read_both = |_| {
             let before = cpu::now();
@@ -122,7 +146,7 @@ fn measure() {
             (cpu::now() - before, before, count)
         };
         let (_, time, count) = (0..8).map(read_both).min().expect("it has read them");
-        (time, count)
+        [time, count]
     };
     let (start, end) = machine::over_50_ms(clock);
     // SAFETY: as above. 0 stops it.
@@ -130,13 +154,7 @@ fn measure() {
         write(INITIAL_COUNT, 0);
         write(TIMER_VECTOR, TIMER);
     }
-    STEPS[0].store(end.0 - start.0, Relaxed);
-    STEPS[1].store(end.1 - start.1, Relaxed);
-    println!(
-        "RATES time_stamp_kHz={} timer_kHz={}",
-        (end.0 - start.0) / MEASURED_MS,
-        (end.1 - start.1) / MEASURED_MS
-    );
+    [end[0] - start[0], end[1] - start[1]]
 }
 
 pub fn from_us(microseconds: u64) -> u64 {
@@ -166,9 +184,10 @@ pub fn set_timer(time: u64) {
     own.most_too_late.fetch_max(in_a_row, Relaxed);
     assert!(
         in_a_row <= MOST_SET_TOO_LATE,
-        "the timer was set to a time that has passed {in_a_row} times in a row, now one of {} us ago. \
-         Its handler began {} us ago",
+        "the timer was set to a time that has passed {in_a_row} times in a row, now one of {} us ago for \
+         {}. Its handler began {} us ago",
         to_us(now - time),
+        tasks::who_asked_for(time),
         to_us(now - own.timer_came.load(Relaxed))
     );
     let [clock, timer] = STEPS.each_ref().map(|steps| steps.load(Relaxed));
@@ -219,9 +238,24 @@ extern "C" fn timer_without_tasks(rip: u64) {
     }
 }
 
-/// As long as there are tasks, tasks.rs has its own handler. Called while nobody has set a timer.
+/// What the timer calls, an `extern "C" fn(u64)`. The gate stays the same: the timer of another CPU can come
+/// at any time, and a CPU may read a gate in parts. Without KVM one took half of the old address and half
+/// of the new one.
+static HANDLES_TIMER: AtomicPtr<()> = AtomicPtr::new(timer_without_tasks as *mut ());
+
+extern "C" fn timer(rip: u64) {
+    let handler = HANDLES_TIMER.load(Relaxed);
+    // SAFETY: only functions of this type are written there.
+    let handler: extern "C" fn(u64) = unsafe { core::mem::transmute(handler) };
+    handler(rip);
+}
+
+pub fn handle_timer(handler: extern "C" fn(u64)) {
+    HANDLES_TIMER.store(handler as *mut (), Relaxed);
+}
+
 pub fn handle_timer_without_tasks() {
-    set_handler(TIMER, timer_entry);
+    handle_timer(timer_without_tasks);
 }
 
 /// Only ends the halt. The CPU then looks for what it is called for.
