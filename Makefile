@@ -5,8 +5,8 @@
 WAYS = stacks queues
 # Each ends in a report of the kernel that is made for it.
 REPORTS = page-fault overflow reports too-long task-overflow task-too-long all-wait
-# The same, for a mistake put in on purpose. Without KVM only.
-REPORTS_EMULATED = timer-too-late timer-too-often rates
+# The same, for a mistake put in on purpose or a machine that lacks something. Without KVM only.
+REPORTS_EMULATED = no-x2apic timer-too-late timer-too-often rates
 RUNS = wake $(WAYS) $(REPORTS) $(REPORTS_EMULATED)
 
 # Everything except the boot. The two parts do not depend on each other: make -j2 check.
