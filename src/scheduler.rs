@@ -527,6 +527,24 @@ impl<M: Memory, L: Lock<M>, W: Way, const CPUS: usize, const TASKS: usize>
         }
     }
 
+    /// Whether this CPU is noted as halted, so that it is called when there is a task for it. For looking at a
+    /// CPU from another one: it changes nothing, and nothing in the library asks it. Where the notes are in a
+    /// queue, it waits for the lock of that.
+    ///
+    /// While others go on, the answer holds only for a moment. A CPU is noted already before its last look,
+    /// and the note is taken away before the message is sent. So one that is not noted and stays halted has
+    /// not got its message.
+    pub fn is_noted_halted(&self, cpu: usize) -> bool {
+        if Self::IN_WORDS {
+            return self.has_halted(cpu);
+        }
+        let queue = &self.all.queues[if Self::ONE { 0 } else { cpu }];
+        // SAFETY: behind the lock.
+        self.locked(queue, |queue| unsafe {
+            queue.halted.read() >> cpu & 1 != 0
+        })
+    }
+
     /// The timer has to come at this time at the latest.
     pub fn due(&self) -> Option<Time> {
         let me = self.me();
