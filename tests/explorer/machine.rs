@@ -5,6 +5,9 @@
 //! written when a CPU leaves the task and read when one goes on with it. Two CPUs on one stack are two
 //! accesses to this word that nothing orders. A CPU without work waits for a message, and if it gets
 //! none the search finds that nobody can go on.
+//!
+//! Left out: interrupts on a CPU that runs a task (one that has halted has its timer), the switch itself
+//! with its registers and stacks, and the locks of the kernel, see `L`.
 
 use std::mem;
 use std::sync::atomic::Ordering::{AcqRel, Acquire, Relaxed, Release};

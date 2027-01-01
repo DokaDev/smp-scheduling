@@ -27,7 +27,7 @@ use smp_scheduling::way::{
     Both, EVENS, EveningOut, Evens, Fixed, From, Halted, LockHeld, Many, OneQueue, PassedOver,
     Queues, Saved, TAKES, Takes, Taking, WaitedFor, Way, Which, Woken,
 };
-use smp_scheduling::{Calls, Here, Next, Scheduler, Time, Why};
+use smp_scheduling::{Calls, Here, Next, Place as At, Scheduler, Time, Why};
 
 type L = Ticket<Real>;
 
@@ -392,7 +392,33 @@ impl<W: Way, const CPUS: usize, const TASKS: usize> Compared<W, CPUS, TASKS> {
                 self.start_from_outside();
             }
             self.step();
+            self.look_from_outside(step);
         }
+    }
+
+    /// At another task and another CPU each time.
+    fn look_from_outside(&self, step: usize) {
+        let (task, cpu) = (step % TASKS, step % CPUS);
+        // SAFETY: as in `step`, and no other CPU does anything.
+        let library = unsafe { self.library.place(task) };
+        let rules = match self.rules.tasks[task].place {
+            Place::Nowhere => At::Free,
+            Place::Claimed | Place::Ready(_) => At::Ready,
+            Place::Runs(on) => At::Runs(on),
+            Place::Left(on, _) => At::Leaves(on),
+            Place::Sleeps => At::Sleeps,
+        };
+        assert_eq!(
+            library, rules,
+            "where task {task} is, the library and the rules"
+        );
+        // SAFETY: as in `step`.
+        let ready = unsafe { self.library.here(cpu) }.is_ready_for(cpu);
+        let rules = self.rules.something_for(cpu);
+        assert_eq!(
+            ready, rules,
+            "ready for CPU {cpu}, the library and the rules"
+        );
     }
 
     /// All that are there sleep. Something from outside has to come.
@@ -506,6 +532,11 @@ ways! {
     EveningOutAgain {
         EVENS: Option<Evens> = Some(Evens { again: true, ..EVENS }),
     }
+    BothOneWord {
+        TAKES: Option<Takes> = Some(TAKES),
+        EVENS: Option<Evens> = Some(EVENS),
+        HALTED: Halted = Halted::OneWord,
+    }
     BothHalf {
         TAKES: Option<Takes> = Some(Takes { many: Many::Half, ..TAKES }),
         EVENS: Option<Evens> = Some(EVENS),
@@ -530,6 +561,7 @@ fn all() -> Vec<Sizes> {
         sizes::<EveningOutAgain>("evening-out-again"),
         sizes::<EveningOutToHalted>("evening-out-to-halted"),
         sizes::<Both>("both"),
+        sizes::<BothOneWord>("both-one-word"),
         sizes::<BothHalf>("both-half"),
     ]
     .into_iter()

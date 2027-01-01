@@ -12,7 +12,7 @@ use smp_locks::memory::{Memory, Plain, Word};
 
 use crate::list::{Links, List};
 use crate::way::{Evens, From, Halted, Held, Many, Noted, Queues, Saved, Takes, Way, Which, Woken};
-use crate::{Calls, Next, Time, Timer, Why};
+use crate::{Calls, Next, Place, Time, Timer, Why};
 
 /// In place of the number of a task, + 1.
 const NOBODY: usize = 0;
@@ -178,14 +178,40 @@ impl<M: Memory, L: Lock<M>, W: Way, const CPUS: usize, const TASKS: usize>
     /// # Safety
     /// The caller runs on this CPU, with interrupts off for as long as it uses what it gets, and uses
     /// one at a time. After `next` has returned something else than `Same`, `left` is the next call on
-    /// this CPU. The scheduler, and every list and lock that is used with it, stays where it is from the
-    /// first call on.
+    /// this CPU, only `due` may come before it. The scheduler, and every list and lock that is used with
+    /// it, stays where it is from the first call on.
     #[inline(always)]
     pub unsafe fn here(&self, cpu: usize) -> Here<'_, M, L, W, CPUS, TASKS> {
         Here {
             all: self,
             cpu,
             stays: PhantomData,
+        }
+    }
+
+    /// For a report. Waits for no lock. A number that was claimed and not started counts as ready.
+    ///
+    /// # Safety
+    /// All other CPUs have stopped, wherever that was.
+    pub unsafe fn place(&self, task: usize) -> Place {
+        let of = &self.tasks[task];
+        if of.used.load(Relaxed) == FREE {
+            return Place::Free;
+        }
+        for (number, cpu) in self.cpus.iter().enumerate() {
+            // SAFETY: nobody writes it, as the caller says.
+            let (leaves, running) = unsafe { (cpu.leaves.read(), cpu.running.read()) };
+            if leaves != 0 && leaves / KINDS == task {
+                return Place::Leaves(number);
+            }
+            if running == task + 1 {
+                return Place::Runs(number);
+            }
+        }
+        if of.wakeups.load(Relaxed) == ASLEEP {
+            Place::Sleeps
+        } else {
+            Place::Ready
         }
     }
 }
@@ -256,6 +282,8 @@ impl<M: Memory, L: Lock<M>, W: Way, const CPUS: usize, const TASKS: usize>
 
     /// A task with a claimed number, ready from now on. It begins on the CPU `on` if there is a choice.
     pub fn start(&self, task: usize, on: usize) -> Calls {
+        // Those that the last task with this number has not used.
+        self.all.tasks[task].wakeups.store(0, Relaxed);
         // SAFETY: the number was claimed, and nobody else knows the task before it is in the queue.
         unsafe { self.all.tasks[task].last.write(on) };
         self.put(task, on)
@@ -434,6 +462,21 @@ impl<M: Memory, L: Lock<M>, W: Way, const CPUS: usize, const TASKS: usize>
             let halted = unsafe { queue.halted.read() };
             halted < TIMED && halted.count_ones() as usize == cpus
         })
+    }
+
+    /// Whether a task is ready now that this CPU could run, be it only after it has compared the queues.
+    /// For looking at a CPU from another one.
+    pub fn is_ready_for(&self, cpu: usize) -> bool {
+        if Self::ONE {
+            // SAFETY: behind the lock.
+            return self.locked(self.queue(), |queue| unsafe { !queue.tasks.is_empty() });
+        }
+        let any = |cpu: usize| self.all.queues[cpu].length.load(Relaxed) != 0;
+        if W::TAKES.is_some() || W::EVENS.is_some() {
+            (0..CPUS).any(any)
+        } else {
+            any(cpu)
+        }
     }
 
     /// The timer has to come at this time at the latest.
@@ -881,7 +924,11 @@ impl<M: Memory, L: Lock<M>, W: Way, const CPUS: usize, const TASKS: usize>
         match W::HALTED {
             Halted::EachAsked => self.me().halted.0.store(1, Relaxed),
             Halted::OneWord => {
-                self.all.halted.0.fetch_add(self.bit(), Relaxed);
+                let before = self.all.halted.0.fetch_add(self.bit(), Relaxed);
+                debug_assert!(
+                    before & self.bit() == 0,
+                    "the sum is the bit of the next CPU"
+                );
             }
         }
     }
@@ -1033,7 +1080,23 @@ impl<M: Memory, L: Lock<M>, W: Way, const CPUS: usize, const TASKS: usize>
         wakeups.load(Relaxed) != 0 && wakeups.fetch_add(ASLEEP, Acquire) != 0
     }
 
+    /// Whether it is in the list of those that sleep until a time on this CPU.
+    fn sleeps_here(&self, task: usize) -> bool {
+        // SAFETY: as in `due`.
+        unsafe {
+            let mut next = self.me().sleepers.read();
+            while next != NOBODY && next != task + 1 {
+                next = self.all.tasks[next - 1].later.read();
+            }
+            next != NOBODY
+        }
+    }
+
     fn sleeps_until(&self, task: usize, until: Time) {
+        debug_assert!(
+            !self.sleeps_here(task),
+            "task {task} was woken by somebody else"
+        );
         // SAFETY: as in `due`.
         unsafe {
             self.all.tasks[task].until.write(until);

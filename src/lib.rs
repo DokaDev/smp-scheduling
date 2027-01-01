@@ -8,7 +8,9 @@
 //!   the other stack and calls [`Here::left`] there before anything else, on a new stack too. Interrupts
 //!   are off from before `next` until after `left`.
 //! - A CPU without a task is on a stack of its own. There it goes round: [`Here::about_to_halt`], halt if
-//!   that is true, [`Here::next`] with [`Why::Idle`].
+//!   that is true, [`Here::next`] with [`Why::Idle`]. After every interrupt too: if a task becomes ready
+//!   in an interrupt on a CPU that has halted, this CPU may be the one that has to run it, and nobody is
+//!   called.
 //! - [`Calls`] are the CPUs that need a message. What the message says does not matter, it only has to
 //!   end a halt.
 //! - The timer is set to [`Here::due`], and when it comes, [`Here::timer`] is called.
@@ -25,6 +27,20 @@ pub mod way;
 
 pub use scheduler::{Here, Scheduler};
 
+/// Where a task is.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Place {
+    /// Nobody has the number.
+    Free,
+    /// In a queue, or on the way to one.
+    Ready,
+    /// On this CPU.
+    Runs(usize),
+    /// This CPU goes on with something else, and `left` has not come yet.
+    Leaves(usize),
+    Sleeps,
+}
+
 /// In any unit, as long as it is the same everywhere. Only times of one CPU are compared.
 pub type Time = usize;
 
@@ -33,10 +49,12 @@ pub type Time = usize;
 pub enum Why {
     /// The running task lets the others go first, by itself or because its turn is over.
     GivesUp,
-    /// The running task waits for a wakeup. If one has come since it last slept, it goes on at once.
+    /// The running task waits for a wakeup. If one has come since it last slept, it goes on at once. It
+    /// can also go on although nobody meant it, if a wakeup for the task that had the number before comes
+    /// late. So it looks again at what it waits for.
     Sleeps,
     /// The same, and the wakeup comes at this time, from the timer of the CPU on which it fell asleep.
-    /// Nobody else wakes it meanwhile.
+    /// Nobody else wakes it meanwhile, not even too late for the task that had the number before.
     SleepsUntil(Time),
     /// The running task has ended. Its number and its stack are free after `left`.
     Ends,

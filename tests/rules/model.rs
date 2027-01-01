@@ -324,6 +324,8 @@ impl Rules {
 
     pub fn start(&mut self, task: usize, on: usize) {
         self.tasks[task].last = on;
+        // None is left from the task that had the number before.
+        self.tasks[task].wakeups = 0;
         self.put(task, on);
     }
 
@@ -331,6 +333,15 @@ impl Rules {
         let to = self.own(on);
         self.tasks[task].place = Place::Ready(to);
         self.queues[to].push(task);
+    }
+
+    /// Whether something is ready that this CPU could run, now or after it has compared.
+    pub fn something_for(&self, cpu: usize) -> bool {
+        if self.takes.is_some() || self.evens.is_some() {
+            self.queues.iter().any(|queue| !queue.is_empty())
+        } else {
+            !self.queues[self.own(cpu)].is_empty()
+        }
     }
 
     /// Whether nothing is ready that this CPU could run.
