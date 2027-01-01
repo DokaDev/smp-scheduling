@@ -17,7 +17,9 @@
 | evening out | a queue for each CPU | each CPU compares from time to time |
 | both | a queue for each CPU | the last two together |
 
-With taking: one task or half of them, the one that has waited longest or the one that came last, from the longest queue or from the next one that has any. With and without the rule that a task that was taken is not taken again before it has run. All [kernels that were read](existing-kernels.md) take one task, none takes half.
+With taking: one task or half of them, the one that has waited longest or the one that came last, from the longest queue or from the next one that has any. All [kernels that were read](existing-kernels.md) take one task, none takes half.
+
+Evening out: with and without the rule that a task that was moved is not moved again before it has run, unless the other CPU has nothing else. Without it the simulation has a task that goes from queue to queue and never runs, with 5 tasks on 2 CPUs that compare after every turn. With it no task got nothing, for 1 to 8 turns between two looks and five numbers of tasks and CPUs. So the rule is on unless a try says otherwise. With taking it is not needed: the CPU runs the oldest one that it has taken at once.
 
 The queues are behind locks. The list with two ends [without a lock](papers.md#taking-work-from-another-cpu) is left out: its owner goes on with what came last, here the one that has waited longest runs next.
 
@@ -29,7 +31,7 @@ Within a queue the next one is always the one that has waited longest, and all t
 
 - A task is in exactly one place: running on one CPU, in one queue, in one list of those who wait, or ended.
 - A stack is used by one CPU at a time.
-- No CPU stays halted while a task is ready that it could run, except with the way "fixed".
+- No CPU stays halted while a task is ready that it could run, except with the way "fixed", and with evening out alone until the CPU compares the next time.
 - A wakeup that had to wake a task has done so once.
 - Who waits for a lock gets it if everybody who has it gives it back.
 
