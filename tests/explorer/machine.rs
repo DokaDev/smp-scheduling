@@ -134,8 +134,14 @@ impl<W: Way, const CPUS: usize, const TASKS: usize> Machine<W, CPUS, TASKS> {
 
     fn send(&self, calls: Calls) {
         for cpu in calls {
-            self.messages[cpu].store(1, Release);
+            self.call(cpu);
         }
+    }
+
+    /// A message sets a bit at the other CPU. Not a plain write: by the rules of the language that could
+    /// come before the write of an earlier message that the CPU has used up already, and would be lost.
+    fn call(&self, cpu: usize) {
+        self.messages[cpu].swap(1, Release);
     }
 
     fn halt(&self, me: usize) {
@@ -191,9 +197,7 @@ impl<W: Way, const CPUS: usize, const TASKS: usize> Machine<W, CPUS, TASKS> {
         assert_eq!(here.running(), Some(task), "the task that runs");
         let Some(step) = self.steps[task].get(at) else {
             if self.ended.fetch_add(1, AcqRel) + 1 == self.lives() {
-                for message in &self.messages {
-                    message.store(1, Release);
-                }
+                (0..CPUS).for_each(|cpu| self.call(cpu));
             }
             return Some(Why::Ends);
         };
