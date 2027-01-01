@@ -151,7 +151,7 @@ So now each measurement has bounds. The counter is read before and after the sta
 | without KVM | 260 in two boots | 206 | 0.035 % |
 | without KVM, 3 real CPUs for 8 | 400 in two boots | 135 | 0.038 % |
 
-- "Off" is from the one rate that lies within the bounds of all measurements of a boot. There was one in each of the five boots.
+- "Off" is from the one rate that lies within the bounds of all measurements of a boot. There was one in each of the five boots. With KVM it is known only within 0.04 %, and "off" is from the middle of that.
 - With KVM the limit cannot be 0.05 %: one reading takes too long there.
 - In 48 boots of the kernel with this rule it took 1 to 3 measurements. At the end of a boot the rate is measured once more: 31 of them got that far, and both were at most 0.023 % apart.
 - With the CPU held for 2 ms on purpose at the end of three of four measurements, two that agree gave a rate 4 % too high, at the start and at the end, and the boot looked good. The bounds gave the right rate after 4.
