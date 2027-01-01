@@ -56,6 +56,9 @@ struct Core {
 }
 
 struct Simulation<W: Way, const CPUS: usize, const TASKS: usize> {
+    /// Each timer comes late, by a random time up to this.
+    latest: Time,
+    late: [Time; CPUS],
     library: Box<Scheduler<Real, Ticket<Real>, W, CPUS, TASKS>>,
     rules: Rules,
     jobs: Vec<Job>,
@@ -76,6 +79,8 @@ impl<W: Way, const CPUS: usize, const TASKS: usize> Simulation<W, CPUS, TASKS> {
         let library: Box<Scheduler<_, _, W, CPUS, TASKS>> = Box::new(Scheduler::NEW);
         library.set_turn(TURN);
         let mut this = Self {
+            latest: 0,
+            late: [0; CPUS],
             library,
             rules: Rules::new::<W>(CPUS, TASKS, TURN),
             jobs: Vec::new(),
@@ -190,7 +195,9 @@ impl<W: Way, const CPUS: usize, const TASKS: usize> Simulation<W, CPUS, TASKS> {
     fn time(&self, cpu: usize) -> Option<Time> {
         let core = &self.cores[cpu];
         let ends = (core.runs).map(|(task, since)| since.saturating_add(self.jobs[task].left));
-        let due = self.on(cpu, |here| here.due());
+        let due = self
+            .on(cpu, |here| here.due())
+            .map(|due| due + self.late[cpu]);
         [ends, due, core.called].into_iter().flatten().min()
     }
 
@@ -223,6 +230,7 @@ impl<W: Way, const CPUS: usize, const TASKS: usize> Simulation<W, CPUS, TASKS> {
 
     fn event(&mut self, cpu: usize) {
         self.account(cpu);
+        self.late[cpu] = self.random.below(self.latest + 1);
         // A message that comes to a CPU that runs was on its way when it found something by itself.
         self.cores[cpu].called = None;
         self.rules.cpus[cpu].called = false;
@@ -316,23 +324,30 @@ impl<const TURNS: usize, const AGAIN: bool> Way for Every<TURNS, AGAIN> {
 }
 
 /// Tasks that never sleep, spread over the CPUs. What the one that got least and the one that got most
-/// have, 1 = the same for all. And moves to another CPU in 100 turns.
-fn shares<W: Way, const CPUS: usize, const TASKS: usize>(turns: usize) -> String {
-    let mut all = Simulation::<W, CPUS, TASKS>::new(&[Kind::Steady; TASKS], |task| task % CPUS, 1);
-    all.until(turns * TURN);
-    let got = all.jobs.iter().map(|job| job.got);
-    assert_eq!(
-        got.clone().sum::<Time>(),
-        CPUS * turns * TURN,
-        "no CPU has nothing to do"
-    );
+/// have, 1 = the same for all. And moves to another CPU in 100 turns. With timers that are late the mean
+/// of 10 runs.
+fn shares<W: Way, const CPUS: usize, const TASKS: usize>(turns: usize, latest: Time) -> String {
+    let seeds = if latest > 0 { 10 } else { 1 };
     let fair = (CPUS * turns * TURN) as f64 / TASKS as f64;
-    let (least, most) = (got.clone().min().unwrap(), got.max().unwrap());
+    let (mut least, mut most, mut moves) = (0.0, 0.0, 0);
+    for seed in 1..=seeds {
+        let mut all =
+            Simulation::<W, CPUS, TASKS>::new(&[Kind::Steady; TASKS], |task| task % CPUS, seed);
+        all.latest = latest;
+        all.until(turns * TURN);
+        let got = all.jobs.iter().map(|job| job.got);
+        let sum: Time = got.clone().sum();
+        assert_eq!(sum, CPUS * turns * TURN, "no CPU has nothing to do");
+        least += got.clone().min().unwrap() as f64 / fair;
+        most += got.max().unwrap() as f64 / fair;
+        moves += all.moves();
+    }
+    let mean = |sum: f64| sum / seeds as f64;
     format!(
         "{:.2} to {:.2}, {:.0}",
-        least as f64 / fair,
-        most as f64 / fair,
-        all.moves() as f64 * 100.0 / turns as f64
+        mean(least),
+        mean(most),
+        mean(moves as f64) * 100.0 / turns as f64
     )
 }
 
@@ -432,10 +447,10 @@ fn main() -> ExitCode {
             $(println!(
                 "| {} | {} | {} | {} | {} |",
                 $name,
-                shares::<$way, 2, 3>(100),
-                shares::<$way, 2, 3>(1000),
-                shares::<$way, 8, 9>(100),
-                shares::<$way, 8, 9>(1000),
+                shares::<$way, 2, 3>(100, 0),
+                shares::<$way, 2, 3>(1000, 0),
+                shares::<$way, 8, 9>(100, 0),
+                shares::<$way, 8, 9>(1000, 0),
             );)*
         };
     }
@@ -452,27 +467,32 @@ fn main() -> ExitCode {
         "\nEvening out with so many turns between two looks, 1000 turns. Again: a task that came from"
     );
     println!(
-        "another queue and has not run since may be taken again. The least and the most that a task got,"
+        "another queue and has not run since may be taken again. Late: each timer comes late, by a random"
     );
-    println!("1 = equal; moves in 100 turns\n");
+    println!(
+        "time up to 1/20 of a turn, mean of 10 runs. Otherwise all turns end at the same moment. The least"
+    );
+    println!("and the most that a task got, 1 = equal; moves in 100 turns\n");
     println!("| Turns | 3 on 2 | 5 on 2 | 7 on 2 | 9 on 8 | 17 on 8 |");
     println!("|---|---|---|---|---|---|");
     macro_rules! every {
-        ($again:literal: $($turns:literal)*) => {
+        ($again:literal, $late:expr, $($turns:literal)*) => {
             $(println!(
-                "| {}{} | {} | {} | {} | {} | {} |",
+                "| {}{}{} | {} | {} | {} | {} | {} |",
                 $turns,
                 if $again { ", again" } else { "" },
-                shares::<Every<$turns, $again>, 2, 3>(1000),
-                shares::<Every<$turns, $again>, 2, 5>(1000),
-                shares::<Every<$turns, $again>, 2, 7>(1000),
-                shares::<Every<$turns, $again>, 8, 9>(1000),
-                shares::<Every<$turns, $again>, 8, 17>(1000),
+                if $late > 0 { ", late" } else { "" },
+                shares::<Every<$turns, $again>, 2, 3>(1000, $late),
+                shares::<Every<$turns, $again>, 2, 5>(1000, $late),
+                shares::<Every<$turns, $again>, 2, 7>(1000, $late),
+                shares::<Every<$turns, $again>, 8, 9>(1000, $late),
+                shares::<Every<$turns, $again>, 8, 17>(1000, $late),
             );)*
         };
     }
-    every!(false: 1 2 3 4 5 6 7 8);
-    every!(true: 1 2 3 4 5 6 7 8);
+    every!(false, 0, 1 2 3 4 5 6 7 8);
+    every!(true, 0, 1 2 3 4 5 6 7 8);
+    every!(false, TURN / 20, 1 2 3 4 5 6 7 8);
 
     println!(
         "\n64 tasks of 1/16 to 32 turns, all started on one CPU, mean of 50 sets. Time until all have"
