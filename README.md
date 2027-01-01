@@ -26,6 +26,6 @@ Not looked at: priorities and deadlines, saving power, CPUs that share a cache i
 - Turning interrupts on and halting are one step only if interrupts were off before and nothing stands between them.
 - With 1 MiB for each of 8 tasks that take turns on one CPU, a turn begins with up to 0.94 ms of loading the caches again.
 
-What is to be tried and how: [plan.md](docs/plan.md).
+What is to be tried and how: [plan.md](docs/plan.md). Mistakes put into the library, and who noticed them: [mistakes.md](docs/mistakes.md).
 
 GPL-2.0-or-later.
