@@ -13,10 +13,11 @@ use super::{LIMIT_US, Tries, counts, turn_if_needed};
 use crate::tasks::{self, Begin, HaltsTooLate, NO_END, Sharing, TASKS, Watched};
 use crate::{apic, cpu};
 
-/// Of some sleeps of `LONG_US` and more the one that is the least late is not later than this. It was 50 us at
-/// most. A timer that takes twice the time is late by as much as they are long.
-const MOST_LATE_US: u64 = 150;
-const LONG_US: u64 = 200;
+/// Of some sleeps of `LONG_US` and more the one that is the least late is not later than this. Of 766 tries in
+/// right kernels it was 180 us in one and 118 at most in the others. A timer that takes twice the time is late
+/// by as much as they are long.
+const MOST_LATE_US: u64 = 1000;
+const LONG_US: u64 = 2000;
 
 pub fn all(tries: &mut Tries) {
     for cpus in counts() {
@@ -111,24 +112,27 @@ pub fn woken_by_interrupts<W: Sharing>(tries: &mut Tries, cpus: usize, tasks: us
 pub fn until_a_time<W: Sharing>(tries: &mut Tries, cpus: usize, tasks: usize) {
     const SLEEPS: u64 = 20;
 
-    let [too_early, by_another_clock, latest] = [const { AtomicU64::new(0) }; 3];
+    let [too_early, by_another_clock, earliest, latest] = [const { AtomicU64::new(0) }; 4];
     let [least, least_long] = [const { AtomicU64::new(u64::MAX) }; 2];
     let turn_us = turn_if_needed::<W>();
+    // With more tasks the timer of one that had to wake sooner finds the others too. So only one that is alone
+    // can say something about the timer, and it needs long sleeps for that.
+    let step_us = if tasks == 1 { 100 } else { 10 };
     let ran = tasks::on::<W>(cpus, tasks, "until_a_time", LIMIT_US, turn_us, &|task| {
         for sleep in 0..SLEEPS {
             // Another order than that of the numbers, and now and then a time that has passed.
-            let us = (task as u64 * 7 + sleep * 13) % 32 * 10;
+            let us = (task as u64 * 7 + sleep * 13) % 32 * step_us;
             let (now, gave_it) = cpu::now_and_here();
             let time = now + apic::from_us(us);
             tasks::sleep_until::<W>(time);
             let (now, here) = cpu::now_and_here();
-            if now < time {
-                let counter = match here == gave_it {
-                    true => &too_early,
-                    false => &by_another_clock,
-                };
-                counter.fetch_add(1, Relaxed);
+            if now < time && here != gave_it {
+                by_another_clock.fetch_add(1, Relaxed);
+                earliest.fetch_max(time - now, Relaxed);
+                // By this clock nobody knows how late it was.
+                continue;
             }
+            too_early.fetch_add(u64::from(now < time), Relaxed);
             let late = now.saturating_sub(time);
             latest.fetch_max(late, Relaxed);
             // One whose time had passed already has not waited for the timer.
@@ -140,11 +144,14 @@ pub fn until_a_time<W: Sharing>(tries: &mut Tries, cpus: usize, tasks: usize) {
             }
         }
     });
-    let [too_early, by_another_clock, latest, least, least_long] =
-        [too_early, by_another_clock, latest, least, least_long].map(AtomicU64::into_inner);
+    let [too_early, by_another_clock, earliest, latest] =
+        [too_early, by_another_clock, earliest, latest].map(AtomicU64::into_inner);
+    let [least, least_long] = [least, least_long].map(AtomicU64::into_inner);
+    // Without a long one there is nothing to print.
+    let least_long = if tasks == 1 { least_long } else { 0 };
     print!(
         "SLEEPS_UNTIL way={} cpus={cpus} tasks={tasks} ended={} sleeps={} moves={} halts={} \
-         least_late_us={} least_late_of_long_us={} latest_us={} too_early={too_early} early_by_another_clock={by_another_clock}",
+         least_late_us={} least_late_of_long_us={} latest_us={} too_early={too_early} early_by_another_clock={by_another_clock} by_us={}",
         W::NAME,
         ran.ended,
         SLEEPS * tasks as u64,
@@ -153,10 +160,12 @@ pub fn until_a_time<W: Sharing>(tries: &mut Tries, cpus: usize, tasks: usize) {
         apic::to_us(least),
         apic::to_us(least_long),
         apic::to_us(latest),
+        apic::to_us(earliest),
     );
-    // With more tasks the timer of one that had to wake sooner finds the others too.
+    // Without KVM all CPUs have the same clock. With it one can be ahead of another by some us.
+    let same_clock = by_another_clock == 0 || !cpu::is_emulated();
     let is_in_time = tasks > 1 || least_long < apic::from_us(MOST_LATE_US);
-    tries.ends(ran.ended == tasks && too_early == 0 && is_in_time);
+    tries.ends(ran.ended == tasks && too_early == 0 && same_clock && is_in_time);
 }
 
 /// A task sleeps until a time, its CPU goes on with one that does not end, and all others halt. Then the timer
@@ -164,7 +173,11 @@ pub fn until_a_time<W: Sharing>(tries: &mut Tries, cpus: usize, tasks: usize) {
 /// second one still runs. If it does not come and none of the others was called, the wakeup lay in the queue.
 /// With turns that end its own CPU would take it soon, and nothing would be seen.
 pub fn timer_calls<W: Sharing>(tries: &mut Tries, cpus: usize) {
-    const ROUNDS: u64 = 20;
+    const LEAST_ROUNDS: u64 = 20;
+    /// So often all others have to have halted before the time comes, otherwise nothing was tried. On few CPUs
+    /// that was so in 6 rounds of 20 only.
+    const HALTED: u64 = 10;
+    const MOST_ROUNDS: u64 = 200;
     /// The others have to halt before it is over.
     const SLEEPS_US: u64 = 1000;
     const SLEEPS: usize = 0;
@@ -173,7 +186,9 @@ pub fn timer_calls<W: Sharing>(tries: &mut Tries, cpus: usize) {
     let goes_on = cpus;
     let [halted_before, lost, late, latest] = [const { AtomicU64::new(0) }; 4];
     let mut all_ended = true;
-    for _ in 0..ROUNDS {
+    let mut rounds = 0;
+    while rounds < LEAST_ROUNDS || halted_before.load(Relaxed) < HALTED && rounds < MOST_ROUNDS {
+        rounds += 1;
         let time = AtomicU64::new(0);
         let holding = AtomicUsize::new(0);
         let [runs, is_back] = [const { AtomicBool::new(false) }; 2];
@@ -211,7 +226,10 @@ pub fn timer_calls<W: Sharing>(tries: &mut Tries, cpus: usize) {
             while !is_back.load(Acquire) {
                 let now = cpu::now();
                 have_halted |= now < time && others().all(tasks::halts);
-                if now > time + apic::from_us(NO_ANSWER_US) {
+                // From when its own timer came, which has to send the message. Before that nothing is lost,
+                // however late it is.
+                let came = apic::timer_came_at(own);
+                if came >= time && now > came + apic::from_us(NO_ANSWER_US) {
                     // Each of them, as only one is called.
                     if others().all(tasks::halts_uncalled) {
                         lost.fetch_add(1, Relaxed);
@@ -230,14 +248,12 @@ pub fn timer_calls<W: Sharing>(tries: &mut Tries, cpus: usize) {
     let [halted_before, lost, late, latest] =
         [halted_before, lost, late, latest].map(AtomicU64::into_inner);
     print!(
-        "TIMER_CALLS way={} cpus={cpus} rounds={ROUNDS} all_ended={all_ended} \
+        "TIMER_CALLS way={} cpus={cpus} rounds={rounds} all_ended={all_ended} \
          others_halted_before={halted_before} lay_in_queue={lost} late={late} latest_us={}",
         W::NAME,
         apic::to_us(latest),
     );
-    // Otherwise nothing was tried.
-    let often_enough = halted_before >= ROUNDS / 2;
-    tries.ends(all_ended && often_enough && lost == 0);
+    tries.ends(all_ended && halted_before >= HALTED && lost == 0);
 }
 
 /// One CPU and one task, which sleeps. The interrupt that wakes it is steered to where the CPU has left the

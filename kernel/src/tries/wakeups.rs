@@ -117,6 +117,9 @@ pub fn waker_goes_on<W: Sharing>(
 ) {
     /// On one machine they took between 1 and 13 s, and what hangs must not look like what is slow.
     const ENOUGH_US: u64 = 5_000_000;
+    /// But what this has to find is rare: once in 10,000 rounds in one kernel where messages were missing. The
+    /// try that has to go wrong needed up to 4072 rounds for that.
+    const LEAST_ROUNDS: u64 = 5000;
 
     let most = MOST_ROUNDS;
     let meeting = Meeting::new();
@@ -151,6 +154,7 @@ pub fn waker_goes_on<W: Sharing>(
             let so_far = needed.load(Relaxed);
             // Whatever comes out of the last one.
             let is_enough = !lies_expected
+                && round >= LEAST_ROUNDS
                 && cpu::now() - first_round > apic::from_us(ENOUGH_US)
                 && [so_far, so_far + 1]
                     .iter()
@@ -211,6 +215,7 @@ pub fn waker_goes_on<W: Sharing>(
         W::NAME,
         W::Way::NOTED,
     );
+    tries.may_last = true;
     tries.ends(if lies_expected {
         lay >= ENOUGH
     } else {
@@ -414,8 +419,15 @@ fn looks_and_notes(tries: &mut Tries, cpus: usize, pairs: usize, waits: Waits) {
         meeting: Meeting,
     }
 
+    /// On few CPUs all rounds took 15 s once, without a single answer that was late.
+    const ENOUGH_US: u64 = 1_000_000;
+    /// Of all pairs together. The one that has to go wrong goes on until it has, for which it needed 566 at
+    /// most.
+    const LEAST_ROUNDS: u64 = 4000;
+
     let loses = waits == Waits::LooksFirst;
     let most = MOST_ROUNDS;
+    let first_round = cpu::now();
     let all = [const {
         Pair {
             list: List::NEW,
@@ -444,7 +456,10 @@ fn looks_and_notes(tries: &mut Tries, cpus: usize, pairs: usize, waits: Waits) {
     let making = |pair: &Pair, waiting: usize| {
         let mut edge = Edge::new();
         for round in 1.. {
-            let is_last = round == most || lost.load(Relaxed) >= ENOUGH;
+            let is_enough = !loses
+                && rounds.load(Relaxed) >= LEAST_ROUNDS
+                && cpu::now().saturating_sub(first_round) > apic::from_us(ENOUGH_US);
+            let is_last = round == most || is_enough || lost.load(Relaxed) >= ENOUGH;
             pair.ready
                 .store(if is_last { u64::MAX } else { round }, Release);
             let mut nobody_called = false;

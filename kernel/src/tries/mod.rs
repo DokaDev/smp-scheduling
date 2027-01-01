@@ -24,11 +24,19 @@ const LIMIT_US: u64 = 20_000_000;
 /// steps.
 const STAYS_US: u64 = 500_000;
 
+/// A try that took longer is not as expected. The count of the timer has 32 bits and is used up after 4.29 s, so a
+/// CPU that halts wakes by then and looks into the queue. A message that was lost only costs that time. In
+/// right kernels a try took 2.5 s at most, apart from `waker_goes_on` and the steps that have to go
+/// wrong, which say so with `may_last`.
+const MOST_MS: u64 = 4000;
+
 pub struct Tries {
     made: u64,
     as_expected: u64,
     /// When the last one ended.
     ended: u64,
+    /// The one that ends next may take longer than `MOST_MS`.
+    may_last: bool,
 }
 
 impl Tries {
@@ -54,12 +62,17 @@ impl Tries {
             let met_fits = if meets { met >= ENOUGH } else { met == 0 };
             as_expected &= met_fits && us < STAYS_US;
         }
+        let lost = tasks::lost_calls();
+        print!(" lost_calls={lost}");
+        as_expected &= lost == 0;
+        let now = cpu::now();
+        let ms = apic::to_us(now - self.ended) / 1000;
+        as_expected &= ms <= MOST_MS || core::mem::take(&mut self.may_last);
+        self.may_last = false;
         self.made += 1;
         self.as_expected += u64::from(as_expected);
-        let now = cpu::now();
         println!(
-            " ms={} {}",
-            apic::to_us(now - self.ended) / 1000,
+            " ms={ms} {}",
             if as_expected { "ok" } else { "NOT_EXPECTED" }
         );
         self.ended = now;
@@ -124,6 +137,7 @@ pub fn all() -> bool {
         made: 0,
         as_expected: 0,
         ended: cpu::now(),
+        may_last: false,
     };
     if cfg!(feature = "stacks") {
         ways::with_one_queue(&mut tries);

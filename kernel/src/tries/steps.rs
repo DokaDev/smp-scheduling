@@ -383,8 +383,8 @@ fn stop_everywhere<W: Sharing>(
     OTHER_HALTS.store(parts.other_halts, Relaxed);
     let [cpus, count] = counts;
     // For one that comes back later than this it looks why. If that is expected at many places, sooner.
-    // Either a CPU halts that nobody has called since: then the wakeup was lost. Or there is none, and the
-    // other CPU is only late.
+    // Either it has no CPU, and one halts that nobody has called since: then the wakeup was lost. Or the other
+    // CPU is only late. While it has one, a third CPU may halt uncalled and be right: nothing is ready for it.
     let limit = apic::from_us(if goes_wrong { 5000 } else { 50_000 });
     let [late, latest, late_cpu] = [const { AtomicU64::new(0) }; 3];
     let comes_back = |place: u64, other: usize, is_back: &dyn Fn() -> bool| {
@@ -392,7 +392,7 @@ fn stop_everywhere<W: Sharing>(
         let [mut is_late, mut is_lost] = [false; 2];
         while !is_back() {
             if !is_lost && cpu::now() - begin > limit {
-                if (0..cpus).any(tasks::halts_uncalled) {
+                if !tasks::runs(other) && (0..cpus).any(tasks::halts_uncalled) {
                     is_lost = true;
                     WRONG_AT.store(place, Relaxed);
                     (parts.rescue)();
@@ -513,13 +513,14 @@ fn stop_everywhere<W: Sharing>(
         // places. At some of them the machine underneath takes its CPU away.
         places / 4
     } else if parts.own_timer {
-        // At the others it had given up already, and came back to the same CPU. The least that was seen is 529
-        // of 893.
+        // At the others it had given up already, and came back to the same CPU. The least that was seen is 498
+        // of 891.
         places / 3
     } else {
         places / 2
     };
     let meets = W::Way::SAVED == Saved::NotLookedAt;
+    tries.may_last = goes_wrong;
     tries.ends_with(
         as_expected && to_the_end.into_inner() && done > least_done,
         meets,

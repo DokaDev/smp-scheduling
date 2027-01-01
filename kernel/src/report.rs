@@ -43,7 +43,7 @@ pub enum Limit {
     SetTooLate,
     /// The timer of a CPU came too often.
     TooOften,
-    /// Two measurements of the clocks are too far from each other.
+    /// No measurement of the clocks is known close enough.
     Rates,
     /// The CPU does not have what the interrupt controller needs.
     NoX2apic,
@@ -187,6 +187,12 @@ pub fn finish(value: u32) -> ! {
         .is_err()
     {
         cpu::stop();
+    }
+    // One that has begun and comes too late for the port stops, as somebody reports already.
+    let begun = CPUS.iter().find(|cpu| cpu.reports.load(Acquire) > 0);
+    if let Some(cpu) = begun {
+        println!("REPORT_LOST cpu={}", cpu.number());
+        machine::exit(machine::FAILURE);
     }
     machine::exit(value)
 }

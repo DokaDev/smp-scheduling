@@ -175,7 +175,10 @@ fn mixed<W: Sharing>(tries: &mut Tries, cpus: usize, tasks: usize) {
     if let Some(cpu) = late {
         print!(" late_cpu={cpu}");
     }
-    let moves_fit = moves_fit::<W>(&ran, cpus, tasks) || late.is_some() && ran.moves == 0;
+    // Among two that were there in time tasks have to move.
+    let in_time = looks().filter(|(came_after, _)| 2 * came_after < ran.turns);
+    let nobody_to_share_with = in_time.count() < 2 && ran.moves == 0;
+    let moves_fit = moves_fit::<W>(&ran, cpus, tasks) || nobody_to_share_with;
     tries.ends(ran.ended == tasks && moves_fit && wrong == 0);
 }
 
@@ -381,11 +384,11 @@ fn shares<W: Sharing>(tries: &mut Tries, cpus: usize) {
         ran.moves
     );
     let may_halt = W::Way::EVENS.is_some() && W::Way::TAKES.is_none();
-    // By taking alone one task moves at most once. A way that takes and compares has to do both: it had
-    // at least 9 moves with 2 CPUs.
+    // By taking alone one task moves at most once. A way that takes and compares has to do both, and the second
+    // move is one by comparing.
     let does_both = W::Way::EVENS.is_some() && W::Way::TAKES.is_some();
-    let moves_enough = !does_both || ran.moves > cpus as u64;
-    // The smallest part that was seen is 0.158, in more than 2000 tries.
+    let moves_enough = !does_both || ran.moves > 1;
+    // The smallest part that was seen is 0.108, with 8 CPUs on 3 real ones.
     let fair = least >= most / 20 && least > 0;
     tries.ends(ran.ended == tasks && fair && moves_enough && (halts == 0 || may_halt));
 }

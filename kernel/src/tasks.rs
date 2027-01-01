@@ -22,8 +22,9 @@ use core::sync::atomic::{
 use smp_locks::memory::Real;
 use smp_locks::read_first::ReadFirst;
 use smp_scheduling::way::{
-    Both, EveningOut, Fixed, From, Halted, LockHeld, Many, NotesTooLate, NothingWaitsForLeft,
-    OneQueue, PassedOver, Queues, Takes, Taking, WaitedFor, WaitedForInTwoSteps, Way, Which, Woken,
+    Both, EveningOut, Fixed, From, Halted, LockHeld, Many, Noted, NotesTooLate,
+    NothingWaitsForLeft, OneQueue, PassedOver, Queues, Takes, Taking, WaitedFor,
+    WaitedForInTwoSteps, Way, Which, Woken,
 };
 use smp_scheduling::{Calls, Here, Next, Place, Scheduler, Why};
 
@@ -54,6 +55,8 @@ pub trait Sharing: Sized + 'static {
     /// See `Watched`.
     const IS_WATCHED: bool = false;
     const HALT: extern "C" fn() = cpu::halt_until_interrupt;
+    /// Otherwise it is there to be seen losing them, and `look_for_lost_calls` leaves it out.
+    const KEEPS_WAKEUPS: bool = matches!(Self::Way::NOTED, Noted::BeforeLastLook);
     /// Whether a CPU that puts a task into a queue looks there again before it halts.
     const LOOKS_AGAIN: bool =
         matches!(Self::Way::QUEUES, Queues::One) || Self::Way::TAKES.is_some();
@@ -124,6 +127,7 @@ sharing! {
     }
     HaltsTooLate => HaltsTooLate: "halts_too_late" {
         const HALT: extern "C" fn() = cpu::halt_after_interrupts_on;
+        const KEEPS_WAKEUPS: bool = false;
     }
     WaitedForInTwoSteps => WaitedForInTwoSteps: "waited_for_in_two_steps" {}
     PassedOver => PassedOver: "passed_over" {}
@@ -714,7 +718,9 @@ unsafe fn change_by<W: Sharing>(why: Why, cut: bool, call: impl FnOnce(*mut u64,
     // The turn of the next task begins here. `next` may have to wait, for a lock or for `left`, and that
     // time counts for the next task. The library counts the end of the turn from the same number.
     let now = cpu::now();
-    let unasked = now.saturating_sub(own.asked.swap(now, Relaxed));
+    // Only this CPU writes there. A `swap` would be a locked instruction in each switch.
+    let unasked = now.saturating_sub(own.asked.load(Relaxed));
+    own.asked.store(now, Relaxed);
     if unasked > own.longest_unasked.load(Relaxed) {
         own.longest_unasked.store(unasked, Relaxed);
     }
@@ -1009,7 +1015,8 @@ extern "C" fn timer<W: Sharing>(rip: u64) {
             unsafe { (*what)() };
         }
     }
-    let is_cut_off = cpu.tasks.is_cut_off.swap(false, Relaxed);
+    let is_cut_off = cpu.tasks.is_cut_off.load(Relaxed);
+    cpu.tasks.is_cut_off.store(false, Relaxed);
     let mut over = false;
     act::<W>(|me| {
         let timer = me.timer(now as usize);
@@ -1040,10 +1047,46 @@ extern "C" fn first_turn<W: Sharing>() -> ! {
     cpu::interrupts_off();
     OF_TASKS[task].has_ended.store(true, Release);
     if LEFT.fetch_sub(1, AcqRel) == 1 {
+        if W::KEEPS_WAKEUPS {
+            look_for_lost_calls::<W>();
+        }
         call_all_others();
     }
     change::<W>(Why::Ends, false);
     unreachable!("a task that ended has the CPU")
+}
+
+/// When the last task has ended, before the others are called for that: has each of them got the messages that
+/// were meant for it? Whoever calls a CPU takes its note away first, in the library, and then sends the
+/// message. So one that halts without a note was called, and if that lasts, the message was lost. Nobody
+/// calls it again then, and it wakes only when its timer comes. What lies in a queue because of that
+/// need not show in a try, this does, whatever the message was for.
+///
+/// In a right kernel it is so for a moment: until the message is sent, and until its handler has begun.
+fn look_for_lost_calls<W: Sharing>() {
+    /// The machine underneath can take one of the two CPUs away meanwhile. That was seen to last 171 ms.
+    const MOST_US: u64 = 500_000;
+
+    let own = cpu::this().number();
+    // SAFETY: interrupts are off, so this stays the CPU, and `act` is not in use. The queues are static.
+    let me = unsafe { W::all().here(own) };
+    let begin = cpu::now();
+    for cpu in (0..TAKE_PART.load(Relaxed)).filter(|cpu| *cpu != own) {
+        while halts(cpu) && !me.is_noted_halted(cpu) {
+            if cpu::now() - begin > apic::from_us(MOST_US) {
+                add_one(&LOST_CALLS);
+                break;
+            }
+            core::hint::spin_loop();
+        }
+    }
+}
+
+static LOST_CALLS: AtomicU64 = AtomicU64::new(0);
+
+/// How many CPUs had not got a message when their run ended, of all runs since this was asked last.
+pub fn lost_calls() -> u64 {
+    LOST_CALLS.swap(0, Relaxed)
 }
 
 /// All other CPUs that take part look again whether there is something to do.

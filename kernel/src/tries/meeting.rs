@@ -97,6 +97,6 @@ impl Edge {
     }
 }
 
-/// Of a try that steers, at most. The same number whether it has to go wrong or must not. Those that have
-/// to have done so `ENOUGH` times after 4700 rounds at the latest, mostly after some hundred.
+/// Of a try that steers, at most. Those that have to go wrong have done so `ENOUGH` times after 4700 rounds at
+/// the latest, mostly after some hundred. On a slow machine `waker_goes_on` ends after half of them.
 pub const MOST_ROUNDS: u64 = 10_000;

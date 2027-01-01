@@ -16,7 +16,7 @@
 # Without KVM only, as what they do is a mistake. Each ends in a report of the limit for it:
 #     timer-too-late  a handler sets the timer to a time that has passed, again and again
 #     timer-too-often the handler of the timer is called again at once, all the time
-#     rates           each measurement of the clocks differs from the one before
+#     rates           no measurement of the clocks is known as close as it has to be
 #     no-x2apic       the machine does not have the mode of the interrupt controller that the kernel needs
 # Runs on the host. Exit status 0 only if the kernel reported success and has found as many CPUs as the
 # machine has. It has room for 8, others are counted and stopped. Leaves build/kernel/boot.log.

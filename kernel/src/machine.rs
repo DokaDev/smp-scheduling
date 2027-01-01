@@ -75,8 +75,11 @@ pub fn exit(value: u32) -> ! {
     cpu::stop()
 }
 
-/// The steps of the time stamp counter in 50 ms, by the third channel of the programmable interval timer.
-pub fn over_50_ms() -> u64 {
+/// The steps of the time stamp counter in 50 ms, by the third channel of the programmable interval timer: at
+/// least and at most so many. The machine underneath can take the CPU away at any place here, so they are
+/// counted from after the start to before the last look that found it running, and from before the start to
+/// after the first look that found it at its end.
+pub fn over_50_ms() -> [u64; 2] {
     /// It counts down at 1193182 Hz.
     const COUNTER: u16 = 0x42;
     const COMMAND: u16 = 0x43;
@@ -92,10 +95,17 @@ pub fn over_50_ms() -> u64 {
         // Both bytes of the count, and one run after which the output goes up.
         out8(COMMAND, 0b1011_0000);
         out8(COUNTER, low);
+        let before = cpu::now();
         out8(COUNTER, high);
-        let begin = cpu::now();
-        while in8(CONTROL) & ENDED == 0 {}
-        cpu::now() - begin
+        let after = cpu::now();
+        let mut still_ran = after;
+        loop {
+            let look = cpu::now();
+            if in8(CONTROL) & ENDED != 0 {
+                return [still_ran - after, cpu::now() - before];
+            }
+            still_ran = look;
+        }
     }
 }
 

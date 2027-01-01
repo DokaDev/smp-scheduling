@@ -67,7 +67,8 @@ extern "C" fn main(info: *const BootInfo) -> ! {
     let mut good = wake::print(&woken);
     on_purpose(info);
     good &= clocks::compare();
-    if !cfg!(feature = "wake") {
+    // With KVM nothing is tried on CPUs that are not what they should be.
+    if !cfg!(feature = "wake") && (good || cpu::is_emulated()) {
         good &= tries::all();
     }
     good &= wake::nobody_came_late(&woken);
@@ -189,7 +190,8 @@ fn on_purpose(info: &BootInfo) {
         assert!(cpu::is_emulated(), "a run without KVM");
         let limit = Limit::Rates as u64;
         report::expect(report::LIMIT, limit..limit + 1, 1);
-        apic::measure(1);
+        // No measurement is known that close.
+        apic::measure(0);
     }
     if cfg!(feature = "all-wait") {
         report::expect(report::ALL_WAIT, 2..3, 1);

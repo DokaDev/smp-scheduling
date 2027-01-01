@@ -84,6 +84,8 @@ pub struct Cpu {
     pub controller: [AtomicU64; 3],
     /// How long it has slept when it had set its timer to 1 ms, the shortest of three times.
     pub slept: AtomicU64,
+    /// See `apic::ratio_off`.
+    pub ratio_off: AtomicU64,
     /// Its place in the run it is called for, plus 1. 0 if it is not called.
     pub called: AtomicUsize,
     /// Which task it runs.
@@ -143,6 +145,7 @@ impl Cpu {
             received: AtomicU64::new(0),
             controller: [const { AtomicU64::new(0) }; 3],
             slept: AtomicU64::new(0),
+            ratio_off: AtomicU64::new(0),
             called: AtomicUsize::new(0),
             tasks: tasks::Own::new(),
             stopped: AtomicBool::new(false),

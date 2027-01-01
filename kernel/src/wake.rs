@@ -94,6 +94,8 @@ others_code_32:
     jmp fword ptr [ebx + {start} + {jump64}]
     .code64
 others_code_64:
+    /* The upper half of a register is not defined after the change to 64 bits. */
+    mov ebx, ebx
     mov rax, [rbx + {start} + {entry}]
     jmp rax
 others_code_end:
@@ -172,7 +174,12 @@ extern "C" fn other(number: u32) -> ! {
     run::wait_for_calls()
 }
 
-/// Sleeps for 1 ms by the timer of this CPU, and notes how long it was.
+/// A wrong divider makes it a factor of 2 or more. The CPU can be stopped between the two readings of a pair,
+/// so this is far above what that makes in 1 ms.
+const MOST_RATIO_OFF: u64 = 50_000;
+
+/// Sleeps for 1 ms by the timer of this CPU, and notes how long it was. Notes also how far its two counters are
+/// from the ratio of the first CPU.
 pub fn try_timer() {
     let own = cpu::this();
     own.waits(Wait::Timer, 0);
@@ -185,6 +192,7 @@ pub fn try_timer() {
         least = least.min(own.timer_came.load(Relaxed) - begin);
     }
     own.slept.store(least, Relaxed);
+    own.ratio_off.store(apic::ratio_off(), Relaxed);
     own.waits(Wait::Nothing, 0);
 }
 
@@ -320,9 +328,10 @@ pub fn print(woken: &Woken) -> bool {
         let same = cpu.state() == first;
         // It cannot come too early.
         let slept = apic::to_us(cpu.slept.load(Relaxed));
-        good &= same && slept >= 999;
+        let ratio_off = cpu.ratio_off.load(Relaxed);
+        good &= same && slept >= 999 && ratio_off < MOST_RATIO_OFF;
         println!(
-            "CPU {} id={} same_state={same} slept_us={slept}",
+            "CPU {} id={} same_state={same} slept_us={slept} ratio_off_in_millionths={ratio_off}",
             cpu.number(),
             cpu.id.load(Relaxed),
         );
