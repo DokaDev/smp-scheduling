@@ -69,7 +69,7 @@ What is expected to go wrong has to go wrong at least once. What damages a stack
 - The library in the explorer: small cases with 2 and 3 CPUs, all orders. Each order of memory in it is made weaker by one step, one at a time.
 - The rules above after each step of long random sequences, against a second, slow version written from the rules.
 - In the kernel, from time to time and from outside: no CPU is halted while a task is ready that it could run. For a moment that is allowed, so it counts only if it stays.
-- Every run of the kernel with KVM and without it, with 1, 2, 3, 4 and 8 CPUs. Each has a limit in time, and what does not end is named.
+- Every run of the kernel with KVM and without it, with 1, 2, 3, 4 and 8 CPUs. Each has a limit in time, and what does not end is named, unless all CPUs hang with interrupts off.
 - Mistakes are put in on purpose, one at a time, to see who notices.
 
 ## Measurements
