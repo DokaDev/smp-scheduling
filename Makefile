@@ -28,7 +28,9 @@ test:
 
 # In QEMU with the loader of uefi-elf-loader, first without KVM: only there two CPUs may meet on one stack
 # on purpose. The second half needs /dev/kvm.
-boot: boot-emulated boot-kvm
+# One after the other, also with -j: a kernel that has not passed without KVM does not run with it.
+boot: boot-emulated
+	$(MAKE) boot-kvm
 
 boot-emulated:
 	for run in "" $(WAYS); do for cpus in 1 2 3 4 8; do tools/boot.sh tcg $$cpus $$run || exit 1; done; done
