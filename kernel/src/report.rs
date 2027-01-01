@@ -78,6 +78,7 @@ pub fn end_counted(write: impl FnOnce(&mut Text) -> fmt::Result) -> ! {
         own.stopped.store(true, Release);
         cpu::stop();
     }
+    apic::note_state();
     // SAFETY: only this CPU uses it until `stopped` is set, and the count above lets it in here once.
     let text = unsafe { &mut *own.text.get() };
     // `Text` has no errors.
@@ -131,7 +132,7 @@ pub fn end_counted(write: impl FnOnce(&mut Text) -> fmt::Result) -> ! {
             );
         }
     }
-    tasks::print();
+    tasks::print(not_stopped == 0);
     let wanted = EXPECTED[3].load(Acquire);
     println!("REPORTS {reports} expected={expected} wanted={wanted} not_stopped={not_stopped}");
     let good = wanted > 0 && reports >= wanted && reports == expected && not_stopped == 0;
@@ -176,6 +177,7 @@ pub extern "C" fn nmi(rip: u64) {
             )
         });
     }
+    apic::note_state();
     own.stopped_at.store(rip, Relaxed);
     own.stopped.store(true, Release);
     cpu::stop();

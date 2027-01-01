@@ -7,18 +7,18 @@ use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
 
 use smp_scheduling::way::OneQueue;
 
-use super::{LIMIT_US, Tries, counts};
+use super::{LIMIT_US, Tries, counts, moves_fit};
 use crate::known::{self, ALL, FLAGS};
 use crate::switch::switch;
-use crate::tasks::{self, NO_END, TASKS};
+use crate::tasks::{self, NO_END, Sharing, TASKS};
 
 pub fn all(tries: &mut Tries) {
     for cpus in counts() {
         // Fewer than CPUs, as many, one more, and as many as there can be.
         let tasks = [1, cpus, cpus + 1, TASKS];
         for tasks in tasks.into_iter().skip(usize::from(cpus == 1)) {
-            giving_up(tries, cpus, tasks);
-            cut_off(tries, cpus, tasks);
+            giving_up::<OneQueue>(tries, cpus, tasks);
+            cut_off::<OneQueue>(tries, cpus, tasks);
         }
     }
 }
@@ -33,35 +33,58 @@ fn changed<const LEN: usize>(values: &[u64; LEN], found: &[u64; LEN]) -> u64 {
     values.iter().zip(found).filter(|(a, b)| a != b).count() as u64
 }
 
-fn giving_up(tries: &mut Tries, cpus: usize, tasks: usize) {
+/// Gives up with known values in the registers. If that was a switch: how many were others afterwards.
+pub fn over_switch<W: Sharing>(task: usize, round: u64) -> Option<u64> {
+    let values = known::values(task as u64, round);
+    let mut found = [0; 6];
+    let mut switched = false;
+    // SAFETY: `over_call` calls `switch` with both, once, and comes back at the next turn.
+    unsafe {
+        tasks::give_up_by::<W>(|save, load| {
+            known::over_call(&values, &mut found, switch, save, load);
+            switched = true;
+        });
+    }
+    switched.then(|| changed(&values, &found))
+}
+
+/// Goes round in a loop of two instructions with known values in all registers, as often as `loops` says,
+/// and returns how many were others afterwards. Whatever comes meanwhile is an interrupt.
+pub fn over_loop(task: usize, round: u64, loops: u64) -> u64 {
+    const RCX: usize = 1;
+    const FLAGS_PLACE: usize = ALL.len() - 1;
+
+    let mut values: [u64; ALL.len()] = known::values(task as u64, round);
+    values[RCX] = loops;
+    // Bit 1 is always set, and bit 9 lets interrupts in.
+    values[FLAGS_PLACE] = values[FLAGS_PLACE] & FLAGS | 1 << 9 | 1 << 1;
+    let mut found = [0; ALL.len()];
+    known::over_time(&values, &mut found);
+    values[0] = values[0].wrapping_add(loops);
+    values[RCX] = 0;
+    changed(&values, &found)
+}
+
+pub fn giving_up<W: Sharing>(tries: &mut Tries, cpus: usize, tasks: usize) {
     const ROUNDS: u64 = 1000;
 
     let least = least(cpus, tasks, ROUNDS);
     let [wrong, compared] = [const { AtomicU64::new(0) }; 2];
     let done = AtomicUsize::new(0);
-    let ran = tasks::on::<OneQueue>(cpus, tasks, "giving_up", LIMIT_US, NO_END, &|task| {
+    let ran = tasks::on::<W>(cpus, tasks, "giving_up", LIMIT_US, NO_END, &|task| {
         let mut own = 0;
         let mut round = 0;
         let mut is_done = false;
         while done.load(Relaxed) < tasks {
             round += 1;
-            let values = known::values(task as u64, round);
-            let mut found = [0; 6];
-            let mut switched = false;
-            // SAFETY: `over_call` calls `switch` with both, once, and comes back at the next turn.
-            unsafe {
-                tasks::give_up_by::<OneQueue>(|save, load| {
-                    known::over_call(&values, &mut found, switch, save, load);
-                    switched = true;
-                });
-            }
-            if switched {
+            if let Some(changed) = over_switch::<W>(task, round) {
                 own += 1;
-                wrong.fetch_add(changed(&values, &found), Relaxed);
+                wrong.fetch_add(changed, Relaxed);
             }
             // Once more in the ordinary way. What lies on the stack has to be there afterwards.
+            let values: [u64; 6] = known::values(task as u64, round);
             let on_stack = core::hint::black_box(values);
-            tasks::give_up::<OneQueue>();
+            tasks::give_up::<W>();
             let same = core::hint::black_box(&on_stack) == &known::values(task as u64, round);
             wrong.fetch_add(u64::from(!same), Relaxed);
             if !is_done && round >= ROUNDS && own >= least {
@@ -73,43 +96,37 @@ fn giving_up(tries: &mut Tries, cpus: usize, tasks: usize) {
     });
     let [wrong, compared] = [wrong, compared].map(AtomicU64::into_inner);
     print!(
-        "REGISTERS how=giving_up cpus={cpus} tasks={tasks} ended={} turns={} moves={} least_moves={} \
+        "REGISTERS how=giving_up way={} cpus={cpus} tasks={tasks} ended={} turns={} moves={} least_moves={} \
          compared={compared} wrong={wrong}",
-        ran.ended, ran.turns, ran.moves, ran.least_moves
+        W::NAME,
+        ran.ended,
+        ran.turns,
+        ran.moves,
+        ran.least_moves
     );
     tries.ends(
         ran.ended == tasks
             && compared >= least * tasks as u64
-            && (ran.moves > 0 || cpus == 1 || tasks <= cpus)
+            && moves_fit::<W>(&ran, cpus, tasks)
             && wrong == 0,
     );
 }
 
-fn cut_off(tries: &mut Tries, cpus: usize, tasks: usize) {
+pub fn cut_off<W: Sharing>(tries: &mut Tries, cpus: usize, tasks: usize) {
     const TURN_US: u64 = 50;
     const CUTS: u64 = 10;
     /// Of the loop of two instructions in which a task is cut off: longer than a turn.
     const LOOPS: u64 = 200_000;
-    const RCX: usize = 1;
-    const FLAGS_PLACE: usize = ALL.len() - 1;
 
     let least = least(cpus, tasks, CUTS);
     let wrong = AtomicU64::new(0);
     let done = AtomicUsize::new(0);
-    let ran = tasks::on::<OneQueue>(cpus, tasks, "cut_off", LIMIT_US, TURN_US, &|task| {
+    let ran = tasks::on::<W>(cpus, tasks, "cut_off", LIMIT_US, TURN_US, &|task| {
         let mut round = 0;
         let mut is_done = false;
         while done.load(Relaxed) < tasks {
             round += 1;
-            let mut values: [u64; ALL.len()] = known::values(task as u64, round);
-            values[RCX] = LOOPS;
-            // Bit 1 is always set, and bit 9 lets interrupts in.
-            values[FLAGS_PLACE] = values[FLAGS_PLACE] & FLAGS | 1 << 9 | 1 << 1;
-            let mut found = [0; ALL.len()];
-            known::over_time(&values, &mut found);
-            values[0] = values[0].wrapping_add(LOOPS);
-            values[RCX] = 0;
-            wrong.fetch_add(changed(&values, &found), Relaxed);
+            wrong.fetch_add(over_loop(task, round, LOOPS), Relaxed);
             if !is_done && round >= CUTS && tasks::cuts_of(task) >= least {
                 is_done = true;
                 done.fetch_add(1, Relaxed);
@@ -118,14 +135,19 @@ fn cut_off(tries: &mut Tries, cpus: usize, tasks: usize) {
     });
     let wrong = wrong.into_inner();
     print!(
-        "REGISTERS how=cut_off cpus={cpus} tasks={tasks} ended={} cuts={} went_on={} moves={} \
+        "REGISTERS how=cut_off way={} cpus={cpus} tasks={tasks} ended={} cuts={} went_on={} moves={} \
          least_moves={} wrong={wrong}",
-        ran.ended, ran.cuts, ran.went_on, ran.moves, ran.least_moves
+        W::NAME,
+        ran.ended,
+        ran.cuts,
+        ran.went_on,
+        ran.moves,
+        ran.least_moves
     );
     tries.ends(
         ran.ended == tasks
             && ran.cuts >= least * tasks as u64
-            && (ran.moves > 0 || cpus == 1 || tasks <= cpus)
+            && moves_fit::<W>(&ran, cpus, tasks)
             && !ran.cut_too_early
             && wrong == 0,
     );

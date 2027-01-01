@@ -13,12 +13,15 @@ use core::sync::atomic::{
     Ordering::{Acquire, Relaxed, Release},
 };
 
-use smp_scheduling::way::{NotesTooLate, NothingWaitsForLeft, OneQueue};
+use smp_scheduling::way::{
+    EveningOut, Fixed, LockHeld, NotesTooLate, NothingWaitsForLeft, OneQueue, PassedOver, Queues,
+    Saved, Taking, WaitedFor, Woken,
+};
 
 use super::wakeups::{List, Waits};
 use super::{LIMIT_US, Tries};
 use crate::exceptions::{self, set_handler};
-use crate::tasks::{self, HaltsTooLate, NO_END, Sharing, Watched};
+use crate::tasks::{self, HaltsTooLate, NO_END, Sharing, TakingHalf, ToHalted, Watched};
 use crate::{apic, cpu, wake};
 
 const TRAP: u64 = 1 << 8;
@@ -28,9 +31,9 @@ pub fn all(tries: &mut Tries) {
         return;
     }
     set_handler(exceptions::DEBUG, after_instruction);
-    sleeps::<OneQueue>(tries, "one_queue", false);
-    sleeps::<NotesTooLate>(tries, "notes_after_last_look", true);
-    sleeps::<HaltsTooLate>(tries, "interrupts_on_before_the_halt", true);
+    sleeps::<OneQueue>(tries, false);
+    sleeps::<NotesTooLate>(tries, true);
+    sleeps::<HaltsTooLate>(tries, true);
     for how in [Waits::LooksFirst, Waits::NotesFirst, Waits::BehindLock] {
         looks_and_notes(tries, how);
     }
@@ -38,16 +41,50 @@ pub fn all(tries: &mut Tries) {
     if wake::there() > 2 {
         two_wake(tries);
     }
-    loses_its_stack::<Watched<OneQueue>>(tries, "put_back_by_left", false);
+    loses_its_stack::<Watched<OneQueue>>(tries, false);
     if cpu::is_emulated() {
-        loses_its_stack::<Watched<NothingWaitsForLeft>>(tries, "nothing", true);
+        loses_its_stack::<Watched<NothingWaitsForLeft>>(tries, true);
     }
     exceptions::report(exceptions::DEBUG);
+}
+
+/// The same for the other ways to keep two CPUs off one stack.
+pub fn with_one_queue(tries: &mut Tries) {
+    if wake::there() < 2 {
+        return;
+    }
+    set_handler(exceptions::DEBUG, after_instruction);
+    of_way::<Watched<PassedOver>>(tries);
+    of_way::<Watched<WaitedFor>>(tries);
+    of_way::<Watched<LockHeld>>(tries);
+    exceptions::report(exceptions::DEBUG);
+}
+
+/// The same with a queue for each CPU.
+pub fn with_own_queues(tries: &mut Tries) {
+    if wake::there() < 2 {
+        return;
+    }
+    set_handler(exceptions::DEBUG, after_instruction);
+    of_way::<Watched<Taking>>(tries);
+    of_way::<Watched<TakingHalf>>(tries);
+    of_way::<Watched<ToHalted>>(tries);
+    // Here no other CPU gets the task.
+    sleeps::<Watched<Fixed>>(tries, false);
+    sleeps::<Watched<EveningOut>>(tries, false);
+    exceptions::report(exceptions::DEBUG);
+}
+
+fn of_way<W: Sharing>(tries: &mut Tries) {
+    sleeps::<W>(tries, false);
+    loses_its_stack::<W>(tries, false);
 }
 
 /// What the tasks do for the place with this number.
 #[derive(Clone, Copy)]
 struct Parts<'a> {
+    /// The first one, before the stretch.
+    before: &'a (dyn Fn() + Sync),
     /// The first one, one instruction after the other.
     stretch: &'a (dyn Fn(u64) + Sync),
     /// The first one afterwards.
@@ -56,6 +93,8 @@ struct Parts<'a> {
     other: &'a (dyn Fn(u64) + Sync),
     /// Whether the second one sleeps in there. It is as far as it can get when its CPU has halted.
     other_halts: bool,
+    /// Whether the way makes it wait at most places until the first one has left its stack.
+    other_waits: bool,
     /// Helps the one that does not come back.
     rescue: &'a (dyn Fn() + Sync),
     /// A third one, if there is one, again and again, and what lets it see the end.
@@ -65,10 +104,12 @@ struct Parts<'a> {
 
 impl Parts<'_> {
     const NONE: Self = Parts {
+        before: &|| {},
         stretch: &|_| {},
         behind_it: &|_| {},
         other: &|_| {},
         other_halts: false,
+        other_waits: false,
         rescue: &tasks::call_all_others,
         third: &|| {},
         at_end: &|| {},
@@ -76,13 +117,13 @@ impl Parts<'_> {
 }
 
 /// The stretch: a task goes to sleep, and its CPU halts. The other one wakes it and keeps its CPU.
-fn sleeps<W: Sharing>(tries: &mut Tries, way: &str, goes_wrong: bool) {
+fn sleeps<W: Sharing>(tries: &mut Tries, goes_wrong: bool) {
     let parts = Parts {
         stretch: &|_| tasks::sleep::<W>(),
         other: &|_| tasks::wake::<W>(0),
         ..Parts::NONE
     };
-    let name = format_args!("sleeps way={way}");
+    let name = format_args!("sleeps way={}", W::NAME);
     stop_everywhere::<W>(tries, [2, 2], name, goes_wrong, &parts);
 }
 
@@ -160,20 +201,37 @@ fn two_wake(tries: &mut Tries) {
 }
 
 /// The stretch: a task goes to sleep, or gives up while a third one is ready. The other one wakes it and
-/// gives up itself, and so takes it if it is in the queue.
-fn loses_its_stack<W: Sharing>(tries: &mut Tries, prevents: &str, goes_wrong: bool) {
+/// gives up itself, and so its CPU takes it if it is in the queue. With a queue for each CPU only one that
+/// has nothing else takes from another one, so there it sleeps.
+fn loses_its_stack<W: Sharing>(tries: &mut Tries, goes_wrong: bool) {
+    let has_to_sleep = W::TAKES.is_some();
+    let wakes_other = || {
+        if has_to_sleep {
+            tasks::wake::<W>(1);
+        }
+    };
     let sleeps = Parts {
         stretch: &|_| tasks::sleep::<W>(),
+        behind_it: &|_| wakes_other(),
         other: &|_| {
             tasks::wake::<W>(0);
-            tasks::give_up::<W>();
+            if has_to_sleep {
+                tasks::sleep::<W>();
+            } else {
+                tasks::give_up::<W>();
+            }
         },
+        other_halts: has_to_sleep,
+        other_waits: matches!(W::SAVED, Saved::WaitedFor | Saved::LockHeld),
         ..Parts::NONE
     };
     let gives_up = Parts {
         stretch: &|_| tasks::give_up::<W>(),
         // Uses up the wakeup.
-        behind_it: &|_| tasks::sleep::<W>(),
+        behind_it: &|_| {
+            tasks::sleep::<W>();
+            wakes_other();
+        },
         third: &|| {
             tasks::give_up::<W>();
             // The CPU may come from the stretch.
@@ -181,8 +239,26 @@ fn loses_its_stack<W: Sharing>(tries: &mut Tries, prevents: &str, goes_wrong: bo
         },
         ..sleeps
     };
-    for (what, count, parts) in [("sleeps", 2, sleeps), ("gives_up", 3, gives_up)] {
-        let name = format_args!("{what} other=takes_it prevents={prevents}");
+    // The third one has to be in the queue of the CPU that is stopped. So that one wakes it.
+    let gives_up_in_own_queue = Parts {
+        before: &|| tasks::wake::<W>(2),
+        third: &|| {
+            tasks::sleep::<W>();
+            trap_off();
+            // It may have been taken instead of the first one.
+            DONE.fetch_max(BEGIN.load(Acquire), Release);
+        },
+        at_end: &|| tasks::wake::<W>(2),
+        ..gives_up
+    };
+    let gives_up = match (W::QUEUES, W::WOKEN) {
+        (Queues::One, _) => Some(gives_up),
+        (_, Woken::WhereItIsWoken) => Some(gives_up_in_own_queue),
+        _ => None,
+    };
+    for (what, count, parts) in [("sleeps", 2, Some(sleeps)), ("gives_up", 3, gives_up)] {
+        let Some(parts) = parts else { continue };
+        let name = format_args!("{what} other=takes_it way={}", W::NAME);
         stop_everywhere::<W>(tries, [2, count], name, goes_wrong, &parts);
     }
 }
@@ -196,8 +272,14 @@ static ADDRESS: AtomicU64 = AtomicU64::new(0);
 static BEGIN: AtomicU64 = AtomicU64::new(0);
 static DONE: AtomicU64 = AtomicU64::new(0);
 static OTHER_HALTS: AtomicBool = AtomicBool::new(false);
-/// The last place at which the other one got as far as it can before the stretch went on. At the others it
-/// waited for a lock that the stopped CPU had, or took longer than `LIMIT_US` in `let_other_begin`.
+/// The last place at which the other one got as far as it can before the stretch went on. At the others,
+/// `not_done`, it waited longer than `LIMIT_US` in `let_other_begin`. Looked at once, with 3 CPUs without KVM
+/// and locks that note who has them: at all of these places the stopped CPU had a lock, or was about to
+/// take it or to give it back. Only with `WaitedFor` it had none at most of them: there the other one waits
+/// for the stack.
+///
+/// The places are instructions, and those come from the compiler. Their number says nothing about another
+/// version.
 static DONE_AT: AtomicU64 = AtomicU64::new(0);
 /// The last place at which one of them did not come back, or the other one wanted to go to a stack that the
 /// stopped CPU had not left.
@@ -239,6 +321,7 @@ fn stop_everywhere<W: Sharing>(
             while waits.load(Acquire) < place {
                 core::hint::spin_loop();
             }
+            (parts.before)();
             STEPS.store(0, Relaxed);
             CHOSEN.store(place, Relaxed);
             trap_on();
@@ -312,15 +395,15 @@ fn stop_everywhere<W: Sharing>(
     // Without protection two CPUs meet on a stack at other times too.
     let right = ran.ended == count && wrong + wrong_later == 0 && ran.met == 0;
     let as_expected = if goes_wrong { wrong > 0 } else { right };
-    tries.ends(as_expected && done > places / 2);
+    tries.ends(as_expected && (done > places / 2 || parts.other_waits));
 }
 
-fn trap_on() {
+pub fn trap_on() {
     // SAFETY: the debug exception has a handler that comes back.
     unsafe { asm!("pushfq", "or qword ptr [rsp], {}", "popfq", const TRAP) };
 }
 
-fn trap_off() {
+pub fn trap_off() {
     // SAFETY: as above.
     unsafe { asm!("pushfq", "and qword ptr [rsp], ~{}", "popfq", const TRAP) };
 }
@@ -375,7 +458,7 @@ extern "C" fn step(frame: &mut Frame) {
 
 /// Comes back when it is as far as it can get.
 fn let_other_begin(place: u64) {
-    /// Longer than it takes. If a lock is held here it does not get further.
+    /// Longer than it takes.
     const LIMIT_US: u64 = 1000;
 
     let [met, halts] = [tasks::met_count(), tasks::halt_count()];

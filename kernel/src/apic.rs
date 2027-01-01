@@ -27,6 +27,9 @@ const ID: u32 = 0x802;
 const END_OF_INTERRUPT: u32 = 0x80b;
 const SPURIOUS_VECTOR: u32 = 0x80f;
 const SOFTWARE_ENABLE: u64 = 1 << 8;
+/// The first of 8 each, with 32 vectors in a word.
+const IN_SERVICE: u32 = 0x810;
+const REQUESTED: u32 = 0x820;
 const COMMAND: u32 = 0x830;
 const TIMER_VECTOR: u32 = 0x832;
 const MASKED: u64 = 1 << 16;
@@ -47,9 +50,19 @@ const ALL_OTHERS: u64 = 0b11 << 18;
 static STEPS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 const MEASURED_MS: u64 = 50;
 
-/// How many messages a CPU may send. Each one goes through the computer underneath, if there is one: all
-/// CPUs together send 200,000 in a boot at most.
-static MOST_SENT: AtomicU64 = AtomicU64::new(200_000 / MOST as u64);
+/// How many messages all CPUs together may send. Each one goes through the computer underneath, if there is
+/// one. A CPU looks each time it has sent so many itself.
+static MOST_SENT: AtomicU64 = AtomicU64::new(200_000 - LOOKS_AFTER * MOST as u64);
+const LOOKS_AFTER: u64 = 64;
+
+/// A handler that sets its own timer to a time that has passed gets the next interrupt at once, and does
+/// nothing else any more. So both have a limit, and the machine ends with a report: how often in a row that
+/// may be, and how often the timer of a CPU may come in 100 ms. The shortest time that a try sets again and
+/// again is 20 us. In a row it was 4 at most in a boot without KVM, and 60 with a handler that set its own
+/// timer too late.
+const MOST_SET_TOO_LATE: u64 = 30;
+const COUNTED_MS: u64 = 100;
+const MOST_TIMERS: u64 = COUNTED_MS * 1000 / 20;
 
 /// How often an interrupt came that nobody asked for: from the old controller or the spurious one.
 static NOBODY_ASKED: AtomicU64 = AtomicU64::new(0);
@@ -134,8 +147,18 @@ fn scale(value: u64, by: u64, of: u64) -> u64 {
 /// The interrupt comes at this time, or at once if it has passed. Replaces what was set before. If
 /// the count is too short for the time, the interrupt comes earlier, and `timer` sets it again.
 pub fn set_timer(time: u64) {
-    cpu::this().timer_set.store(time, Relaxed);
+    let own = cpu::this();
+    own.timer_set.store(time, Relaxed);
     let steps = time.saturating_sub(cpu::now());
+    let in_a_row = match steps {
+        0 => own.set_too_late.load(Relaxed) + 1,
+        _ => 0,
+    };
+    own.set_too_late.store(in_a_row, Relaxed);
+    assert!(
+        in_a_row <= MOST_SET_TOO_LATE,
+        "the timer was set to a time that has passed {in_a_row} times in a row"
+    );
     let [clock, timer] = STEPS.each_ref().map(|steps| steps.load(Relaxed));
     // A count of 0 would stop the timer.
     let count = (scale(steps, timer, clock) + 1).min(u64::from(u32::MAX));
@@ -157,6 +180,17 @@ pub fn timer_came(rip: u64) -> Option<(u64, u64)> {
     end_of_interrupt();
     own.timer_came.store(now, Relaxed);
     own.timer_set.store(0, Relaxed);
+    let timers = own.timers.load(Relaxed) + 1;
+    own.timers.store(timers, Relaxed);
+    if now - own.counted_since.load(Relaxed) > from_us(COUNTED_MS * 1000) {
+        own.counted_since.store(now, Relaxed);
+        own.timers_before.store(timers, Relaxed);
+    }
+    let lately = timers - own.timers_before.load(Relaxed);
+    assert!(
+        lately <= MOST_TIMERS,
+        "the timer came {lately} times in {COUNTED_MS} ms"
+    );
     let deadline = own.deadline.load(Relaxed);
     if deadline == 0 {
         return None;
@@ -181,6 +215,28 @@ pub fn handle_timer_without_tasks() {
 /// Only ends the halt. The CPU then looks for what it is called for.
 extern "C" fn call(_: u64) {
     end_of_interrupt();
+    let received = &cpu::this().received;
+    received.store(received.load(Relaxed) + 1, Relaxed);
+}
+
+/// For a report: what only this CPU can read. Which of the interrupts of the timer and of messages wait to
+/// be taken, which are in service (bit 0 and bit 1), and what is left of the count of the timer. 0 is a timer
+/// that does not run.
+pub fn note_state() {
+    let both = |first: u32| {
+        let of = |vector: u64| {
+            // SAFETY: reading it changes nothing.
+            let word = unsafe { read(first + vector as u32 / 32) };
+            word >> (vector % 32) & 1
+        };
+        of(TIMER) | of(CALL) << 1
+    };
+    // SAFETY: as above.
+    let left = unsafe { read(CURRENT_COUNT) };
+    let [waits, in_service, count] = &cpu::this().controller;
+    waits.store(both(REQUESTED), Relaxed);
+    in_service.store(both(IN_SERVICE), Relaxed);
+    count.store(left, Relaxed);
 }
 
 /// Without it no other interrupt of the same or a lower class comes.
@@ -219,16 +275,22 @@ pub fn call_one(cpu: usize) {
     let sent = &cpu::this().sent;
     let count = sent.load(Relaxed) + 1;
     sent.store(count, Relaxed);
-    assert!(
-        count <= MOST_SENT.load(Relaxed),
-        "a CPU has sent {count} messages"
-    );
+    if count.is_multiple_of(LOOKS_AFTER) {
+        let all = sent_count();
+        assert!(all <= MOST_SENT.load(Relaxed), "{all} messages were sent");
+    }
     send(u64::from(CPUS[cpu].id.load(Relaxed)) << 32 | CALL);
 }
 
-/// Of all CPUs, when they do nothing any more.
+/// Of all CPUs. Exact when they do nothing any more.
 pub fn sent_count() -> u64 {
     CPUS.iter().map(|cpu| cpu.sent.load(Relaxed)).sum()
+}
+
+/// Of the CPU whose timer came most often.
+pub fn most_timers() -> u64 {
+    let all = CPUS.iter().map(|cpu| cpu.timers.load(Relaxed));
+    all.max().unwrap_or(0)
 }
 
 pub fn nobody_asked_count() -> u64 {

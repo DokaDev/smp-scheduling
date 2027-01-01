@@ -61,8 +61,17 @@ pub struct Cpu {
     pub deadline: AtomicU64,
     /// What its timer is set to. 0 if it has come since.
     pub timer_set: AtomicU64,
-    /// How many messages it has sent.
+    /// How often its timer came, how often before `counted_since`, and how often in a row it was set to a
+    /// time that had passed.
+    pub timers: AtomicU64,
+    pub timers_before: AtomicU64,
+    pub counted_since: AtomicU64,
+    pub set_too_late: AtomicU64,
+    /// How many messages it has sent, and how many have come.
     pub sent: AtomicU64,
+    pub received: AtomicU64,
+    /// Of its interrupt controller, when it stopped for a report: see `apic::note_state`.
+    pub controller: [AtomicU64; 3],
     /// How long it has slept when it had set its timer to 1 ms.
     pub slept: AtomicU64,
     /// Its place in the run it is called for, plus 1. 0 if it is not called.
@@ -109,7 +118,13 @@ impl Cpu {
             timer_came: AtomicU64::new(0),
             deadline: AtomicU64::new(0),
             timer_set: AtomicU64::new(0),
+            timers: AtomicU64::new(0),
+            timers_before: AtomicU64::new(0),
+            counted_since: AtomicU64::new(0),
+            set_too_late: AtomicU64::new(0),
             sent: AtomicU64::new(0),
+            received: AtomicU64::new(0),
+            controller: [const { AtomicU64::new(0) }; 3],
             slept: AtomicU64::new(0),
             called: AtomicUsize::new(0),
             tasks: tasks::Own::new(),

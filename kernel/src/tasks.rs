@@ -21,10 +21,11 @@ use core::sync::atomic::{
 use smp_locks::memory::Real;
 use smp_locks::read_first::ReadFirst;
 use smp_scheduling::way::{
-    Evens, Halted, Held, Noted, NotesTooLate, NothingWaitsForLeft, OneQueue, Queues, Saved, Takes,
-    Way, Woken,
+    Both, EveningOut, Evens, Fixed, From, Halted, Held, LockHeld, Many, Noted, NotesTooLate,
+    NothingWaitsForLeft, OneQueue, PassedOver, Queues, Saved, Takes, Taking, WaitedFor,
+    WaitedForInTwoSteps, Way, Which, Woken,
 };
-use smp_scheduling::{Calls, Here, Next, Scheduler, Why};
+use smp_scheduling::{Calls, Here, Next, Place, Scheduler, Why};
 
 use crate::cpu::{self, CPUS, Cpu, InterruptsOff, MOST, Wait};
 use crate::exceptions::{interrupt_entry, set_handler};
@@ -47,6 +48,7 @@ pub type Me<'a, W> = Here<'a, Real, QueueLock, W, MOST, TASKS>;
 /// A way to share the tasks, with the queues that belong to it: each has its own, so that the library is
 /// not asked at run time which one it is.
 pub trait Sharing: Way + Sized {
+    const NAME: &'static str;
     /// See `Watched`.
     const IS_WATCHED: bool = false;
     const HALT: fn() = cpu::halt_until_interrupt;
@@ -57,8 +59,9 @@ pub trait Sharing: Way + Sized {
 }
 
 macro_rules! sharing {
-    ($($way:ty { $($other:item)* })+) => {
+    ($($way:ty: $name:literal { $($other:item)* })+) => {
         $(impl Sharing for $way {
+            const NAME: &'static str = $name;
             $($other)*
 
             #[inline(always)]
@@ -72,7 +75,8 @@ macro_rules! sharing {
 
 /// The same way, and the CPU looks before each switch whether another one is still on the stack where it
 /// wants to go. That is counted, and it waits until the other one has left: a way that does not prevent
-/// it shows that, and damages nothing. It counts as well how often its timer was due during a switch.
+/// it shows that, and damages nothing. It counts as well how often its timer was due during a switch,
+/// how long each task ran, and how long a CPU halted beside a task that was ready.
 pub struct Watched<W>(PhantomData<W>);
 
 impl<W: Way> Way for Watched<W> {
@@ -84,6 +88,7 @@ impl<W: Way> Way for Watched<W> {
     const SAVED: Saved = W::SAVED;
     const NOTED: Noted = W::NOTED;
     const HELD: Held = W::HELD;
+    const SHOWS_RUNNING: bool = W::SHOWS_RUNNING;
 }
 
 /// One queue, and interrupts go on before the halt and not together with it. To see it go wrong.
@@ -93,16 +98,80 @@ impl Way for HaltsTooLate {
     const QUEUES: Queues = Queues::One;
 }
 
+/// A queue for each CPU, and everything that is different in `Taking` and can be chosen: half of the queue
+/// of the next CPU that has any, those that came last, a task that is woken goes to the CPU that wakes it,
+/// and all CPUs note in one word that they have halted.
+pub struct TakingHalf;
+
+impl Way for TakingHalf {
+    const QUEUES: Queues = Queues::Each;
+    const TAKES: Option<Takes> = Some(Takes {
+        many: Many::Half,
+        which: Which::Newest,
+        from: From::Next,
+    });
+    const WOKEN: Woken = Woken::WhereItIsWoken;
+    const HALTED: Halted = Halted::OneWord;
+}
+
+/// Like `Taking`, and a task that is woken goes to a CPU that has halted, if there is one.
+pub struct ToHalted;
+
+impl Way for ToHalted {
+    const QUEUES: Queues = Queues::Each;
+    const TAKES: Option<Takes> = Taking::TAKES;
+    const WOKEN: Woken = Woken::ToHalted;
+}
+
 sharing! {
-    OneQueue {}
-    NotesTooLate {}
-    HaltsTooLate {
-        const HALT: fn() = cpu::halt_after_interrupts_on;
-    }
-    Watched<OneQueue> {
+    OneQueue: "one_queue" {}
+    NotesTooLate: "notes_too_late" {}
+    Watched<NotesTooLate>: "notes_too_late" {
         const IS_WATCHED: bool = true;
     }
-    Watched<NothingWaitsForLeft> {
+    HaltsTooLate: "halts_too_late" {
+        const HALT: fn() = cpu::halt_after_interrupts_on;
+    }
+    WaitedForInTwoSteps: "waited_for_in_two_steps" {}
+    PassedOver: "passed_over" {}
+    WaitedFor: "waited_for" {}
+    LockHeld: "lock_held" {}
+    Fixed: "fixed" {}
+    Taking: "taking" {}
+    ToHalted: "to_halted" {}
+    EveningOut: "evening_out" {}
+    Both: "both" {}
+    Watched<OneQueue>: "one_queue" {
+        const IS_WATCHED: bool = true;
+    }
+    Watched<NothingWaitsForLeft>: "nothing_waits" {
+        const IS_WATCHED: bool = true;
+    }
+    Watched<PassedOver>: "passed_over" {
+        const IS_WATCHED: bool = true;
+    }
+    Watched<WaitedFor>: "waited_for" {
+        const IS_WATCHED: bool = true;
+    }
+    Watched<LockHeld>: "lock_held" {
+        const IS_WATCHED: bool = true;
+    }
+    Watched<Fixed>: "fixed" {
+        const IS_WATCHED: bool = true;
+    }
+    Watched<Taking>: "taking" {
+        const IS_WATCHED: bool = true;
+    }
+    Watched<TakingHalf>: "taking_half" {
+        const IS_WATCHED: bool = true;
+    }
+    Watched<ToHalted>: "to_halted" {
+        const IS_WATCHED: bool = true;
+    }
+    Watched<EveningOut>: "evening_out" {
+        const IS_WATCHED: bool = true;
+    }
+    Watched<Both>: "both" {
         const IS_WATCHED: bool = true;
     }
 }
@@ -116,6 +185,9 @@ pub struct Own {
     /// When the turn of the task began.
     began: AtomicU64,
     halts: AtomicU64,
+    /// When it halted last, and when it went on. The first one is the later one for as long as it halts.
+    halt_began: AtomicU64,
+    halt_ended: AtomicU64,
     /// How often a turn was over and the task went on, although more tasks were there than CPUs.
     went_on: AtomicU64,
     /// When the next interrupt of `interrupted` is due.
@@ -134,6 +206,10 @@ struct WatchedCpu {
     met: AtomicU64,
     /// How often the timer was due during a switch.
     between: AtomicU64,
+    /// When another CPU called it last. See `longest_step` for the others.
+    called: AtomicU64,
+    looked: AtomicU64,
+    longest_step: AtomicU64,
 }
 
 impl Own {
@@ -143,6 +219,8 @@ impl Own {
             main: AtomicU64::new(0),
             began: AtomicU64::new(0),
             halts: AtomicU64::new(0),
+            halt_began: AtomicU64::new(0),
+            halt_ended: AtomicU64::new(0),
             went_on: AtomicU64::new(0),
             next_interrupt: AtomicU64::new(u64::MAX),
             watched: WatchedCpu {
@@ -151,6 +229,9 @@ impl Own {
                 ended: AtomicU64::new(0),
                 met: AtomicU64::new(0),
                 between: AtomicU64::new(0),
+                called: AtomicU64::new(0),
+                looked: AtomicU64::new(0),
+                longest_step: AtomicU64::new(0),
             },
         }
     }
@@ -181,8 +262,24 @@ struct Task {
     /// For the report: how it lost the CPU last, and the place in the code. Null as long as it has not.
     lost_by: AtomicUsize,
     lost_at: AtomicPtr<Location<'static>>,
+    watched: WatchedTask,
 }
 
+/// See `Watched`.
+struct WatchedTask {
+    /// How long it ran.
+    ran: AtomicU64,
+    /// When it lost the CPU last, and when it wants to be woken if it sleeps until a time.
+    lost: AtomicU64,
+    until: AtomicU64,
+    sleeps: AtomicU64,
+    /// Written by whoever wakes it, after that.
+    wakeups: AtomicU64,
+    woken: AtomicU64,
+}
+
+const SLEEPING: usize = 2;
+const SLEEPING_UNTIL: usize = 3;
 const LOST_BY: [&str; 4] = ["giving_up", "cut_off", "sleeping", "sleeping_until"];
 
 static OF_TASKS: [Task; TASKS] = [const {
@@ -196,6 +293,14 @@ static OF_TASKS: [Task; TASKS] = [const {
         has_ended: AtomicBool::new(false),
         lost_by: AtomicUsize::new(0),
         lost_at: AtomicPtr::new(null_mut()),
+        watched: WatchedTask {
+            ran: AtomicU64::new(0),
+            lost: AtomicU64::new(0),
+            until: AtomicU64::new(0),
+            sleeps: AtomicU64::new(0),
+            wakeups: AtomicU64::new(0),
+            woken: AtomicU64::new(0),
+        },
     }
 }; TASKS];
 
@@ -218,6 +323,20 @@ struct Interrupt(UnsafeCell<Option<*const (dyn Fn() + Sync)>>);
 // SAFETY: the first CPU writes it while there are no tasks, and only handlers that come while there are
 // tasks read it.
 unsafe impl Sync for Interrupt {}
+
+/// For a report: where the library has a task, and the way it asks for that.
+static PLACE: PlaceOf = PlaceOf(UnsafeCell::new(None));
+
+type AskPlace = fn(usize) -> Place;
+struct PlaceOf(UnsafeCell<Option<AskPlace>>);
+
+// SAFETY: the first CPU writes it while there are no tasks, and only a report reads it.
+unsafe impl Sync for PlaceOf {}
+
+fn place<W: Sharing>(task: usize) -> Place {
+    // SAFETY: only `print` calls this, when all other CPUs have stopped.
+    unsafe { W::all().place(task) }
+}
 
 /// While `during` has tasks, the timer of each CPU that takes part calls `what` about every `us`
 /// microseconds, with interrupts off. Called by the first CPU while there are no tasks.
@@ -303,6 +422,42 @@ pub fn on<W: Sharing>(
     turn_us: u64,
     work: &(dyn Fn(usize) + Sync),
 ) -> Ran {
+    let begin = Begin {
+        cpus,
+        tasks,
+        on: &|task| task % cpus,
+    };
+    begin.run::<W>(name, limit_us, turn_us, work)
+}
+
+/// The same with more to choose.
+pub struct Begin<'a> {
+    pub cpus: usize,
+    pub tasks: usize,
+    /// On which CPU a task begins, if the way gives a choice.
+    pub on: &'a dyn Fn(usize) -> usize,
+}
+
+impl Begin<'_> {
+    pub fn run<W: Sharing>(
+        &self,
+        name: &'static str,
+        limit_us: u64,
+        turn_us: u64,
+        work: &(dyn Fn(usize) + Sync),
+    ) -> Ran {
+        begin::<W>(self, name, limit_us, turn_us, work)
+    }
+}
+
+fn begin<W: Sharing>(
+    begin: &Begin,
+    name: &'static str,
+    limit_us: u64,
+    turn_us: u64,
+    work: &(dyn Fn(usize) + Sync),
+) -> Ran {
+    let &Begin { cpus, tasks, .. } = begin;
     // SAFETY: there are no tasks now. The other lifetime is that of this call: it does not return before
     // all tasks have ended.
     unsafe {
@@ -310,6 +465,7 @@ pub fn on<W: Sharing>(
             *const (dyn Fn(usize) + Sync + '_),
             *const Work,
         >(work));
+        *PLACE.0.get() = Some(place::<W>);
     }
     let turn = match turn_us {
         NO_END => NO_END,
@@ -322,6 +478,8 @@ pub fn on<W: Sharing>(
     for Cpu { tasks: own, .. } in &CPUS {
         for counter in [
             &own.halts,
+            &own.halt_began,
+            &own.halt_ended,
             &own.went_on,
             &own.watched.met,
             &own.watched.between,
@@ -335,16 +493,31 @@ pub fn on<W: Sharing>(
             // SAFETY: the number was free, so the CPU has left the stack for good.
             let stack_pointer = unsafe { first(Stack::Task(number), first_turn::<W>) };
             task.stack_pointer.store(stack_pointer, Relaxed);
-            for counter in [&task.turns, &task.moves, &task.cuts] {
+            let watched = &task.watched;
+            for counter in [
+                &task.turns,
+                &task.moves,
+                &task.cuts,
+                &watched.ran,
+                &watched.sleeps,
+                &watched.wakeups,
+            ] {
                 counter.store(0, Relaxed);
             }
+            watched.lost.store(cpu::now(), Relaxed);
+            task.lost_by.store(0, Relaxed);
+            let on = (begin.on)(number);
+            task.cpu.store(on, Relaxed);
             task.shortest_cut.store(u64::MAX, Relaxed);
             task.has_ended.store(false, Relaxed);
             task.lost_at.store(null_mut(), Relaxed);
-            let calls = me.start(number, number % cpus);
+            let calls = me.start(number, on);
             assert!(calls.is_empty(), "a CPU has halted before the start");
             calls
         });
+    }
+    if W::IS_WATCHED && HALTED_BESIDE_WORK.load(Relaxed) == NOT_LOOKED {
+        HALTED_BESIDE_WORK.store(0, Relaxed);
     }
     set_handler(apic::TIMER, timer_entry::<W>);
     const ALL: [usize; MOST] = {
@@ -388,6 +561,11 @@ fn until_all_ended<W: Sharing>() {
     if interval > 0 {
         next_interrupt.store(cpu::now() + interval, Relaxed);
     }
+    if W::IS_WATCHED {
+        // What was before the tasks is not a step.
+        own.tasks.watched.looked.store(cpu::now(), Relaxed);
+        own.tasks.watched.longest_step.store(0, Relaxed);
+    }
     loop {
         // Comes back when there is nothing to do.
         change::<W>(Why::Idle, false);
@@ -416,7 +594,18 @@ fn until_all_ended<W: Sharing>() {
                     report::all_wait(left);
                 }
             }
+            own.tasks.halt_began.store(cpu::now(), Release);
             W::HALT();
+            own.tasks.halt_ended.store(cpu::now(), Release);
+            if W::IS_WATCHED {
+                let watched = &own.tasks.watched;
+                let called = watched.called.load(Relaxed);
+                let is_called = called > own.tasks.halt_began.load(Relaxed);
+                // Otherwise it was the timer, and nothing has lasted too long.
+                let since = if is_called { called } else { cpu::now() };
+                watched.looked.store(since, Relaxed);
+                look_at_clock(watched);
+            }
             if waits_for_others {
                 WAIT_FOR_OTHERS.fetch_sub(1, AcqRel);
             }
@@ -435,7 +624,12 @@ pub fn act<W: Sharing>(what: impl FnOnce(&Me<'_, W>) -> Calls) {
     // begins afterwards. The queues are static. `change` and `arrive` see to it that `left` comes first
     // after a switch.
     let me = unsafe { W::all().here(cpu::this().number()) };
-    what(&me).for_each(apic::call_one);
+    what(&me).for_each(|cpu| {
+        if W::IS_WATCHED {
+            CPUS[cpu].tasks.watched.called.store(cpu::now(), Release);
+        }
+        apic::call_one(cpu);
+    });
 }
 
 /// Gives the CPU to the next task, or to the main stack if there is none. Comes back when the caller has
@@ -455,16 +649,28 @@ unsafe fn change_by<W: Sharing>(why: Why, cut: bool, call: impl FnOnce(*mut u64,
     let cpu = cpu::this();
     let own = &cpu.tasks;
     let now = cpu::now();
+    if W::IS_WATCHED {
+        look_at_clock(&own.watched);
+        if why == Why::Sleeps {
+            add_one(&OF_TASKS[own.running.load(Relaxed)].watched.sleeps);
+        }
+    }
     let mut next = Next::Same;
     act::<W>(|me| {
         next = me.next(why, now as usize);
         timer_at_the_latest(cpu, due(me));
         Calls::NOBODY
     });
+    if W::IS_WATCHED {
+        own.watched.looked.store(cpu::now(), Relaxed);
+    }
     let to = match next {
         Next::Same => {
             // A wakeup that was there already does not begin a new turn.
             if why == Why::GivesUp {
+                if W::IS_WATCHED {
+                    ran_until(own, now);
+                }
                 own.began.store(now, Relaxed);
             }
             if cut && LEFT.load(Relaxed) > TAKE_PART.load(Relaxed) {
@@ -477,9 +683,16 @@ unsafe fn change_by<W: Sharing>(why: Why, cut: bool, call: impl FnOnce(*mut u64,
     };
     let from = own.running.load(Relaxed);
     if from != MAIN {
+        if W::IS_WATCHED {
+            ran_until(own, now);
+            OF_TASKS[from].watched.lost.store(now, Relaxed);
+        }
         let lost_by = match why {
-            Why::SleepsUntil(_) => 3,
-            Why::Sleeps => 2,
+            Why::SleepsUntil(time) => {
+                OF_TASKS[from].watched.until.store(time as u64, Relaxed);
+                SLEEPING_UNTIL
+            }
+            Why::Sleeps => SLEEPING,
             _ => usize::from(cut),
         };
         let at = core::ptr::from_ref(Location::caller()).cast_mut();
@@ -494,6 +707,9 @@ unsafe fn change_by<W: Sharing>(why: Why, cut: bool, call: impl FnOnce(*mut u64,
             .store(task.shortest_cut.load(Relaxed).min(length), Relaxed);
     }
     if to != MAIN {
+        if W::IS_WATCHED {
+            look_for_halts::<W>(to, now);
+        }
         start_turn(cpu, to, now);
     }
     if W::IS_WATCHED {
@@ -523,10 +739,13 @@ fn arrive<W: Sharing>() {
     let watched = &cpu::this().tasks.watched;
     if W::IS_WATCHED {
         watched.leaves.store(MAIN, Release);
+        look_at_clock(watched);
     }
     act::<W>(|me| me.left());
     if W::IS_WATCHED {
-        watched.ended.store(cpu::now(), Relaxed);
+        let now = cpu::now();
+        watched.ended.store(now, Relaxed);
+        watched.looked.store(now, Relaxed);
     }
 }
 
@@ -547,6 +766,74 @@ fn wait_until_left(cpu: &Cpu, task: usize) {
             while is_there(other) {
                 core::hint::spin_loop();
             }
+        }
+    }
+}
+
+fn ran_until(own: &Own, now: u64) {
+    let ran = &OF_TASKS[own.running.load(Relaxed)].watched.ran;
+    let more = now - own.began.load(Relaxed);
+    ran.store(ran.load(Relaxed) + more, Relaxed);
+}
+
+fn look_at_clock(watched: &WatchedCpu) {
+    let now = cpu::now();
+    let step = now.saturating_sub(watched.looked.load(Relaxed));
+    if step > watched.longest_step.load(Relaxed) {
+        watched.longest_step.store(step, Relaxed);
+    }
+    watched.looked.store(now, Relaxed);
+}
+
+/// For a task that does nothing else for a while: this CPU has got on until now.
+pub fn gets_on() {
+    let _off = InterruptsOff::new();
+    look_at_clock(&cpu::this().tasks.watched);
+}
+
+/// The longest time, since this was asked last, in which this CPU did not get on: between two looks at the
+/// clock with a few instructions in between, or from a message to the end of the halt. Where it may wait for
+/// a lock does not count. Only with `Watched`, and if the task calls `gets_on` all the time.
+pub fn longest_step() -> u64 {
+    let _off = InterruptsOff::new();
+    let watched = &cpu::this().tasks.watched;
+    look_at_clock(watched);
+    watched.longest_step.swap(0, Relaxed)
+}
+
+/// See `halted_beside_work`.
+static HALTED_BESIDE_WORK: AtomicU64 = AtomicU64::new(NOT_LOOKED);
+const NOT_LOOKED: u64 = u64::MAX;
+
+/// The longest time, since this was asked last, that a CPU halted while a task was ready that it could
+/// run. That may be so for a moment, until the message has come or the CPU compares the queues. Nothing if
+/// no way was `Watched`.
+pub fn halted_beside_work() -> Option<u64> {
+    Some(HALTED_BESIDE_WORK.swap(NOT_LOOKED, Relaxed)).filter(|longest| *longest != NOT_LOOKED)
+}
+
+/// Who takes a task looks which CPUs have halted since it was ready. A task that nobody takes is not seen
+/// here, but then the time of the try runs out. One that was woken through a list or a lock counts as
+/// ready from now on only.
+fn look_for_halts<W: Sharing>(number: usize, now: u64) {
+    let task = &OF_TASKS[number];
+    let watched = &task.watched;
+    let lost = watched.lost.load(Relaxed);
+    let ready = match task.lost_by.load(Relaxed) {
+        SLEEPING if watched.wakeups.load(Acquire) < watched.sleeps.load(Relaxed) => now,
+        SLEEPING => lost.max(watched.woken.load(Relaxed)),
+        SLEEPING_UNTIL => lost.max(watched.until.load(Relaxed)),
+        _ => lost,
+    };
+    let any = W::LOOKS_AGAIN || W::EVENS.is_some();
+    let on = task.cpu.load(Relaxed);
+    for cpu in CPUS.iter().filter(|cpu| any || cpu.number() == on) {
+        let began = cpu.tasks.halt_began.load(Acquire);
+        let ended = cpu.tasks.halt_ended.load(Acquire);
+        let end = if began > ended { now } else { ended };
+        let both = end.saturating_sub(began.max(ready));
+        if both > HALTED_BESIDE_WORK.load(Relaxed) {
+            HALTED_BESIDE_WORK.fetch_max(both, Relaxed);
         }
     }
 }
@@ -611,7 +898,10 @@ extern "C" fn timer<W: Sharing>(rip: u64) {
         let timer = me.timer(now as usize);
         over = timer.over;
         if !over {
-            timer_at_the_latest(cpu, due(me));
+            // Comparing the queues can be due already, and stays so until a CPU without a task looks again.
+            // With the timer set to that, the next interrupt would come at once, and it would never look.
+            let due = Some(due(me)).filter(|time| *time > now);
+            timer_at_the_latest(cpu, due.unwrap_or(u64::MAX));
         }
         timer.calls
     });
@@ -667,7 +957,68 @@ pub fn sleep_until<W: Sharing>(time: u64) {
 }
 
 pub fn wake<W: Sharing>(task: usize) {
-    act::<W>(|me| me.wake(task));
+    wake_and::<W>(task, |_| ());
+}
+
+/// The same, and tells whom it calls for that.
+pub fn wake_and<W: Sharing>(task: usize, tell: impl FnOnce(Calls)) {
+    act::<W>(|me| {
+        let calls = me.wake(task);
+        tell(calls);
+        calls
+    });
+    if W::IS_WATCHED {
+        let watched = &OF_TASKS[task].watched;
+        watched.woken.store(cpu::now(), Relaxed);
+        watched.wakeups.fetch_add(1, Release);
+    }
+}
+
+/// Whether this number was free. Then it is the caller's, for `start_claimed`.
+pub fn claim<W: Sharing>(number: usize) -> bool {
+    let mut is_free = false;
+    act::<W>(|me| {
+        is_free = me.claim(number);
+        Calls::NOBODY
+    });
+    is_free
+}
+
+/// Sleeps until the task with this number has ended and its stack was left. Then the number is the
+/// caller's. Returns how often it has slept for that.
+pub fn claim_at_the_end<W: Sharing>(number: usize) -> u64 {
+    for slept in 0.. {
+        let mut is_free = false;
+        act::<W>(|me| {
+            is_free = me.claim_at_the_end(number);
+            Calls::NOBODY
+        });
+        if is_free {
+            return slept;
+        }
+        sleep::<W>();
+    }
+    unreachable!()
+}
+
+/// A new task with a claimed number, on the stack of the one that had it before.
+pub fn start_claimed<W: Sharing>(number: usize, on: usize) {
+    let _off = InterruptsOff::new();
+    LEFT.fetch_add(1, AcqRel);
+    if W::IS_WATCHED {
+        wait_until_left(cpu::this(), number);
+    }
+    let task = &OF_TASKS[number];
+    // SAFETY: the number was free, so the CPU has left the stack for good. Where the way does not see to
+    // that, it has been waited for.
+    let stack_pointer = unsafe { first(Stack::Task(number), first_turn::<W>) };
+    task.stack_pointer.store(stack_pointer, Relaxed);
+    task.has_ended.store(false, Relaxed);
+    task.lost_by.store(0, Relaxed);
+    task.lost_at.store(null_mut(), Relaxed);
+    task.watched.lost.store(cpu::now(), Relaxed);
+    task.cpu.store(on, Relaxed);
+    act::<W>(|me| me.start(number, on));
 }
 
 /// The same as `give_up` for a try that looks at the registers directly before and after the switch: what
@@ -687,8 +1038,63 @@ pub fn cuts_of(task: usize) -> u64 {
     OF_TASKS[task].cuts.load(Relaxed)
 }
 
-/// For a report: where each task is. All other CPUs have stopped.
-pub fn print() {
+/// See `Watched`: how long this task ran since `on`, in steps of the time stamp counter.
+pub fn ran_of(task: usize) -> u64 {
+    OF_TASKS[task].watched.ran.load(Relaxed)
+}
+
+/// Whether this CPU halts for want of work.
+fn halts(cpu: usize) -> bool {
+    let own = &CPUS[cpu].tasks;
+    own.halt_began.load(Acquire) > own.halt_ended.load(Acquire)
+}
+
+/// Whether it does, and nobody has called it since. Only with `Watched`.
+pub fn halts_uncalled(cpu: usize) -> bool {
+    let own = &CPUS[cpu].tasks;
+    halts(cpu) && own.watched.called.load(Acquire) < own.halt_began.load(Acquire)
+}
+
+/// Whether this task has lost the CPU by sleeping, and has none.
+pub fn sleeps(number: usize) -> bool {
+    let runs = |cpu: &Cpu| cpu.tasks.running.load(Acquire) == number;
+    OF_TASKS[number].lost_by.load(Relaxed) == SLEEPING && !CPUS.iter().any(runs)
+}
+
+/// For a report: what each CPU waits for that takes part, and where each task is. The library is only asked
+/// if all other CPUs have stopped.
+pub fn print(have_stopped: bool) {
+    if STARTED.load(Relaxed) == 0 {
+        return;
+    }
+    let now = cpu::now();
+    // From now on, or 0 for never.
+    let in_us = |time: u64| match time {
+        0 | u64::MAX => 0,
+        time if time < now => -(apic::to_us(now - time) as i64),
+        time => apic::to_us(time - now) as i64,
+    };
+    for cpu in &CPUS[..TAKE_PART.load(Relaxed)] {
+        let [waits, in_service, count] = cpu.controller.each_ref().map(|word| word.load(Relaxed));
+        println!(
+            "CPU_STATE {} halted={} halts={} timer_set_in_us={} next_interrupt_in_us={} ends_in_us={} \
+             timer_count_left={count} waits_timer={} waits_message={} in_service={in_service:#b} \
+             sent={} received={} timers={}",
+            cpu.number(),
+            halts(cpu.number()),
+            cpu.tasks.halts.load(Relaxed),
+            in_us(cpu.timer_set.load(Relaxed)),
+            in_us(cpu.tasks.next_interrupt.load(Relaxed)),
+            in_us(cpu.deadline.load(Relaxed)),
+            waits & 1,
+            waits >> 1,
+            cpu.sent.load(Relaxed),
+            cpu.received.load(Relaxed),
+            cpu.timers.load(Relaxed),
+        );
+    }
+    // SAFETY: written before the tasks started. No other CPU writes it now.
+    let place = unsafe { *PLACE.0.get() }.filter(|_| have_stopped);
     for (number, task) in OF_TASKS[..STARTED.load(Relaxed)].iter().enumerate() {
         let on = CPUS
             .iter()
@@ -705,6 +1111,9 @@ pub fn print() {
             task.moves.load(Relaxed),
             task.cuts.load(Relaxed),
         );
+        if let Some(place) = place {
+            print!(" place={:?}", place(number));
+        }
         // SAFETY: null, or from a reference that is good for ever.
         let lost_at = unsafe { task.lost_at.load(Relaxed).as_ref() };
         if let (Some(at), false) = (lost_at, state == "ended") {

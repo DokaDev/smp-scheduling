@@ -1,0 +1,285 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+//! The other ways to share the tasks, and to keep two CPUs off one stack. All of them make the same tries.
+//! All are `Watched`.
+
+use core::sync::atomic::{
+    AtomicU64, AtomicUsize,
+    Ordering::{Acquire, Relaxed, Release},
+};
+
+use smp_scheduling::way::{
+    Both, EveningOut, Fixed, LockHeld, OneQueue, PassedOver, Taking, WaitedFor,
+};
+
+use super::meeting::{Edge, Meeting};
+use super::{LIMIT_US, Tries, interrupts, moves_fit, registers, wakeups};
+use crate::tasks::{self, Begin, NO_END, Sharing, TASKS, TakingHalf, ToHalted, Watched};
+use crate::{apic, cpu, wake};
+
+/// The ways to keep two CPUs off one stack, with one queue.
+pub fn with_one_queue(tries: &mut Tries) {
+    // Has made the tries that are not new here already, in the run without a name.
+    new_ones::<Watched<OneQueue>>(tries);
+    old_ones::<Watched<PassedOver>>(tries);
+    old_ones::<Watched<WaitedFor>>(tries);
+    old_ones::<Watched<LockHeld>>(tries);
+}
+
+/// The ways with a queue for each CPU.
+pub fn with_own_queues(tries: &mut Tries) {
+    old_ones::<Watched<Fixed>>(tries);
+    old_ones::<Watched<Taking>>(tries);
+    old_ones::<Watched<TakingHalf>>(tries);
+    old_ones::<Watched<ToHalted>>(tries);
+    old_ones::<Watched<EveningOut>>(tries);
+    old_ones::<Watched<Both>>(tries);
+}
+
+fn counts() -> impl Iterator<Item = usize> {
+    let there = wake::there();
+    [1, 2, there - 1, there]
+        .into_iter()
+        .enumerate()
+        .filter(move |(place, cpus)| {
+            if *place < 2 {
+                *cpus <= there
+            } else {
+                *cpus > 2
+            }
+        })
+        .map(|(_, cpus)| cpus)
+}
+
+fn old_ones<W: Sharing>(tries: &mut Tries) {
+    for cpus in counts() {
+        registers::giving_up::<W>(tries, cpus, TASKS);
+        registers::cut_off::<W>(tries, cpus, TASKS);
+        wakeups::in_turns::<W>(tries, cpus, cpus, 50);
+        interrupts::woken_by_interrupts::<W>(tries, cpus, TASKS);
+        interrupts::until_a_time::<W>(tries, cpus, TASKS);
+        // Each round costs messages, and more CPUs do nothing else than these two.
+        if cpus == 2 {
+            wakeups::waker_goes_on::<W>(tries, cpus, 1, false);
+        }
+    }
+    new_ones::<W>(tries);
+}
+
+fn new_ones<W: Sharing>(tries: &mut Tries) {
+    for cpus in counts() {
+        mixed::<W>(tries, cpus, cpus + 1);
+        mixed::<W>(tries, cpus, TASKS);
+        if cpus > 1 {
+            ends::<W>(tries, cpus, false);
+            ends::<W>(tries, cpus, true);
+            alone::<W>(tries, cpus);
+            all_on_one::<W>(tries, cpus);
+            shares::<W>(tries, cpus);
+        }
+    }
+}
+
+/// Every task loses the CPU by giving up, by the timer and by sleeping. Half of them sleep until a time,
+/// the others wake each other in pairs.
+fn mixed<W: Sharing>(tries: &mut Tries, cpus: usize, tasks: usize) {
+    const ROUNDS: u64 = 60;
+    const LOOPS: u64 = 20_000;
+
+    let wrong = AtomicU64::new(0);
+    let before = apic::sent_count();
+    let ran = tasks::on::<W>(cpus, tasks, "mixed", LIMIT_US, 50, &|task| {
+        let other = task ^ 1;
+        let in_pair = task % 4 < 2 && other < tasks;
+        for round in 1..=ROUNDS {
+            let changed = registers::over_switch::<W>(task, round).unwrap_or(0)
+                + registers::over_loop(task, round, LOOPS);
+            wrong.fetch_add(changed, Relaxed);
+            if in_pair {
+                tasks::wake::<W>(other);
+                tasks::sleep::<W>();
+            } else {
+                let us = (task as u64 * 7 + round * 13) % 32 * 5;
+                tasks::sleep_until::<W>(cpu::now() + apic::from_us(us));
+            }
+        }
+    });
+    let wrong = wrong.into_inner();
+    print!(
+        "MIXED way={} cpus={cpus} tasks={tasks} ended={} turns={} moves={} cuts={} halts={} messages={} \
+         stack_in_use={} wrong={wrong}",
+        W::NAME,
+        ran.ended,
+        ran.turns,
+        ran.moves,
+        ran.cuts,
+        ran.halts,
+        apic::sent_count() - before,
+        ran.met,
+    );
+    tries.ends(
+        ran.ended == tasks && moves_fit::<W>(&ran, cpus, tasks) && ran.met == 0 && wrong == 0,
+    );
+}
+
+/// A task waits for the end of another one and then starts a new one with its number, on the same stack.
+/// Either it sleeps until then. Or it is steered to the moment at which the other one leaves its stack, and
+/// finds the number in use if it comes before.
+fn ends<W: Sharing>(tries: &mut Tries, cpus: usize, sleeps: bool) {
+    const ROUNDS: u64 = 300;
+    const SECOND: usize = 1;
+
+    let meeting = Meeting::new();
+    let [done, wrong, came_before] = [const { AtomicU64::new(0) }; 3];
+    let ran = tasks::on::<W>(cpus, 2, "ends", LIMIT_US, NO_END, &|task| {
+        if task == SECOND {
+            let round = done.load(Acquire) + 1;
+            if !sleeps {
+                meeting.follows(round);
+            }
+            done.store(round, Release);
+            return;
+        }
+        let mut edge = Edge::new();
+        for round in 1..=ROUNDS {
+            let was_before = if sleeps {
+                tasks::claim_at_the_end::<W>(SECOND) > 0
+            } else {
+                meeting.leads(round, edge.near(round));
+                let is_free = tasks::claim::<W>(SECOND);
+                while !is_free && !tasks::claim::<W>(SECOND) {
+                    core::hint::spin_loop();
+                }
+                !is_free
+            };
+            edge.came(!was_before);
+            came_before.fetch_add(u64::from(was_before), Relaxed);
+            wrong.fetch_add(u64::from(done.load(Acquire) != round), Relaxed);
+            if round < ROUNDS {
+                tasks::start_claimed::<W>(SECOND, 1);
+            } else {
+                tasks::act::<W>(|me| me.give_back(SECOND));
+            }
+        }
+    });
+    let [came_before, wrong] = [came_before, wrong].map(AtomicU64::into_inner);
+    print!(
+        "ENDS way={} sleeps={sleeps} cpus={cpus} ended={} rounds={ROUNDS} came_before={came_before} \
+         stack_in_use={} wrong={wrong}",
+        W::NAME,
+        ran.ended,
+        ran.met
+    );
+    let both_sides = (ROUNDS / 10..ROUNDS - ROUNDS / 10).contains(&came_before);
+    let meets = if sleeps { came_before > 0 } else { both_sides };
+    tries.ends(ran.ended == 2 && meets && ran.met == 0 && wrong == 0);
+}
+
+/// One task, and all other CPUs have nothing to do.
+fn alone<W: Sharing>(tries: &mut Tries, cpus: usize) {
+    const SLEEPS: u64 = 50;
+
+    let before = apic::sent_count();
+    let ran = tasks::on::<W>(cpus, 1, "alone", LIMIT_US, 50, &|task| {
+        // At the start each CPU looks once, and may get the task if it comes before the first one.
+        while tasks::halt_count() < cpus as u64 - 1 {
+            core::hint::spin_loop();
+        }
+        for round in 0..SLEEPS {
+            tasks::give_up::<W>();
+            registers::over_loop(task, round, 20_000);
+            tasks::sleep_until::<W>(cpu::now() + apic::from_us(round * 5));
+        }
+    });
+    let messages = apic::sent_count() - before;
+    print!(
+        "ALONE way={} cpus={cpus} ended={} turns={} moves={} messages={messages}",
+        W::NAME,
+        ran.ended,
+        ran.turns,
+        ran.moves,
+    );
+    // Without taking, a CPU that has halted compares the queues from time to time. It sees how many lie in
+    // the other one, and not whether anything runs there: one that is about to take its only task looks
+    // like one that has two.
+    let may_move = W::EVENS.is_some() && W::TAKES.is_none();
+    // At most one for each wakeup, and two for each other CPU: to begin, and at the end.
+    let few_messages = messages <= SLEEPS + 2 * (cpus as u64 - 1);
+    tries.ends(ran.ended == 1 && (ran.moves == 0 || may_move) && few_messages);
+}
+
+/// All tasks begin on the first CPU.
+fn all_on_one<W: Sharing>(tries: &mut Tries, cpus: usize) {
+    const TURN_US: u64 = 200;
+    /// Of each task. The machine underneath may take a CPU away for a while, and it has to get one as well.
+    const TURNS: u64 = 40;
+
+    let tasks = 2 * cpus;
+    // When each CPU ran a task for the first time.
+    let first = [const { AtomicU64::new(u64::MAX) }; cpu::MOST];
+    let begin = Begin {
+        cpus,
+        tasks,
+        on: &|_| 0,
+    };
+    let ran = begin.run::<W>("all_on_one", LIMIT_US, TURN_US, &|task| {
+        while tasks::ran_of(task) < apic::from_us(TURN_US * TURNS) {
+            first[cpu::this().number()].fetch_min(cpu::now(), Relaxed);
+            registers::over_loop(task, 1, 1000);
+        }
+    });
+    let first = first.map(AtomicU64::into_inner);
+    let had_work = first.iter().filter(|time| **time != u64::MAX).count();
+    let times = || first.iter().filter(|time| **time != u64::MAX);
+    let latest = times().max().unwrap_or(&0) - times().min().unwrap_or(&0);
+    print!(
+        "ALL_ON_ONE way={} cpus={cpus} tasks={tasks} ended={} had_work={had_work} latest_us={} \
+         turn_us={TURN_US} moves={}",
+        W::NAME,
+        ran.ended,
+        apic::to_us(latest),
+        ran.moves
+    );
+    let shares = W::LOOKS_AGAIN || W::EVENS.is_some();
+    tries.ends(ran.ended == tasks && had_work == if shares { cpus } else { 1 });
+}
+
+/// One task more than CPUs, and none gives up. How equally the time is spread is only printed: on a computer
+/// that others use too it says as much about them. But each task has to get some, and no CPU may halt
+/// before the end, as there is always a task for it. Evening out alone does not promise that: who compares
+/// at the start can take the only task of a CPU that has not begun yet, and that one may halt until it
+/// compares. Without KVM one halted in 101 of 200 tries, in the first 5 of 50 ms.
+fn shares<W: Sharing>(tries: &mut Tries, cpus: usize) {
+    const TURN_US: u64 = 500;
+    const TURNS: u64 = 100;
+
+    let tasks = cpus + 1;
+    let begun = AtomicUsize::new(0);
+    let end = AtomicU64::new(u64::MAX);
+    let halts = AtomicU64::new(0);
+    let ran = tasks::on::<W>(cpus, tasks, "shares", LIMIT_US, TURN_US, &|_| {
+        if begun.fetch_add(1, Relaxed) == 0 {
+            end.store(cpu::now() + apic::from_us(TURN_US * TURNS), Relaxed);
+        }
+        loop {
+            // In this order: all end at the same time, and then CPUs do halt.
+            let so_far = tasks::halt_count();
+            if cpu::now() >= end.load(Relaxed) {
+                return;
+            }
+            halts.fetch_max(so_far, Relaxed);
+        }
+    });
+    let halts = halts.into_inner();
+    let of = || (0..tasks).map(|task| apic::to_us(tasks::ran_of(task)));
+    let [least, most] = [of().min(), of().max()].map(|us| us.unwrap_or(0));
+    print!(
+        "SHARES way={} cpus={cpus} tasks={tasks} ended={} least_us={least} most_us={most} \
+         turn_us={TURN_US} went_on={} moves={} halts_before_the_end={halts}",
+        W::NAME,
+        ran.ended,
+        ran.went_on,
+        ran.moves
+    );
+    let may_halt = W::EVENS.is_some() && W::TAKES.is_none();
+    tries.ends(ran.ended == tasks && least > 0 && (halts == 0 || may_halt));
+}

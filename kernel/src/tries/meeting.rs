@@ -8,8 +8,8 @@ use core::sync::atomic::{
 
 use crate::cpu;
 
-/// How long a task that answers may take, far longer than it does, also if the machine underneath takes
-/// its CPU away for a while. After that it counts as not woken.
+/// How long a task that answers may take, far longer than it does. After that whoever waits looks why: it
+/// was not woken, or the machine underneath has taken its CPU away. That was seen to last 170 ms.
 pub const NO_ANSWER_US: u64 = 50_000;
 /// After so many that were not woken a try has shown what it can.
 pub const ENOUGH: u64 = 3;
@@ -44,7 +44,13 @@ impl Meeting {
     }
 
     pub fn follows(&self, round: u64) {
+        self.follows_and(round, || ());
+    }
+
+    /// Does this again and again while it waits.
+    pub fn follows_and(&self, round: u64, meanwhile: impl Fn()) {
         while self.round.load(Acquire) < round {
+            meanwhile();
             core::hint::spin_loop();
         }
         work(-self.later.load(Relaxed));
@@ -90,12 +96,6 @@ impl Edge {
     }
 }
 
-/// Of a try that steers, at most. One that has to go wrong ends when it has.
-pub fn most_rounds(goes_wrong: bool) -> u64 {
-    match (goes_wrong, cpu::is_emulated()) {
-        (false, _) => 1000,
-        (true, true) => 20_000,
-        // Each can cost a message.
-        (true, false) => 3000,
-    }
-}
+/// Of a try that steers, at most. The same number whether it has to go wrong or must not. Those that have
+/// to have done so `ENOUGH` times after 4700 rounds at the latest, mostly after some hundred.
+pub const MOST_ROUNDS: u64 = 10_000;
