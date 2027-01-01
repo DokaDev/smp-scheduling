@@ -1,7 +1,7 @@
 <!-- SPDX-License-Identifier: GPL-2.0-or-later -->
 # Clocks: the counters of several CPUs in a virtual machine
 
-Read in source, retrieved 2027-01-01. Nothing here was tried or measured on a machine.
+Read in source, retrieved 2027-01-01. Only [the last section](#tried) was tried on a machine.
 
 | Short | Source |
 |---|---|
@@ -102,3 +102,31 @@ The host is itself a guest of an outer host.
 
 - When a guest may compare the counters of two CPUs: no statement found except bit 0 above. The text that comes with KVM says that "there is no way to guarantee the TSC remains in perfect synchronization unless it is explicitly guaranteed by the architecture" ([timekeeping.rst L465-L468](https://github.com/torvalds/linux/blob/adc218676eef25575469234709c2d87185ca223a/Documentation/virt/kvm/x86/timekeeping.rst#L465-L468)).
 - Conclusion: all these comparisons are made at start, with both CPUs in a loop. They do not see what comes with halting later.
+
+## Tried
+
+With KVM on an AMD CPU, 2027-01-01. The kernel runs in a virtual machine, and that one runs in another virtual machine. 8 CPUs. Two clocks are compared by 30 questions and answers, which give a limit on both sides, 90 to 150 ns apart.
+
+**One clock ahead.** One boot, 2,000 rounds. In each, all CPUs halted for 1 ms and were then compared with the first one. In 1,981 rounds no clock was ahead of the middle one by 500 ns or more. In 4 rounds one was ahead by more than 2 us, and none was ever behind by that much. That CPU was then compared with all others three times:
+
+| Ahead by | Compared at once | After running for that time and 1 ms more | After halting for that time and 1 ms more |
+|---|---|---|---|
+| 5.9 us | of all seven, by 5.6 to 5.9 us | the same | gone |
+| 7.5 us | of all seven, by 7.5 to 7.6 us | the same | gone |
+| 4.0 us | of all seven, by 3.9 to 4.0 us | the same | gone |
+| 5.0 us | of all seven, by 5.0 us | the same | gone |
+
+In the first case another one was ahead by 0.3 us itself, and still was after that.
+
+- That is what follows from the steps above for a lead. Four cases in one boot, and why it came about was not seen.
+- A clock that seems to be behind the first one can also mean that the first one is ahead. Only a comparison with the others tells which.
+
+**One clock against the timer of the same CPU.** Four boots, windows of 1 ms. One reading of both takes 7 to 14 us here, so differences much below 1 % cannot be told.
+
+| CPUs that run | Windows | Differ by less than 1 % | By 1 to 10 % | By more |
+|---|---|---|---|---|
+| 1 | 8,000 | 8,000 | 0 | 0 |
+| 8 | 64,000 | 63,977 | 23 | 0 |
+
+- The largest difference was 75 us. Where the 23 come from was not looked at.
+- Some windows were much longer than 1 ms, because the CPU was away. Clock and timer say the same there: in eight of the longest, of 18 to 23 ms, they differ by 1 us at most. So the time away is part of the block.
