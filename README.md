@@ -52,7 +52,7 @@ A try ends when it has lost 3 or a few more.
 | each CPU compares from time to time | 39.6, 46.6 | 42.2, 47.1 | 170 |
 | both | 41.7, 45.9 | 41.4, 47.6 | 156 |
 
-Taking alone does not make the parts equal: no CPU runs out of work, so nobody takes anything, and two tasks share one CPU to the end.
+Taking alone does not make the parts equal: hardly any CPU runs out of work before the end, so one task at most is taken, and two tasks share one CPU nearly all the time.
 
 **A lock that lets tasks sleep.** No addition was lost behind it, without it 2,531 to 2,972 of about 3,190. With 32 tasks, of which as many as there are CPUs only work, on 1 to 8 CPUs:
 
