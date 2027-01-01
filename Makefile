@@ -34,7 +34,7 @@ boot-emulated:
 	for run in "" $(WAYS); do for cpus in 1 2 3 4 8; do tools/boot.sh tcg $$cpus $$run || exit 1; done; done
 
 boot-kvm:
-	for run in "" stacks; do for cpus in 1 2 3 4 8; do tools/boot.sh kvm $$cpus $$run || exit 1; done; done
+	for run in "" $(WAYS); do for cpus in 1 2 3 4 8; do tools/boot.sh kvm $$cpus $$run || exit 1; done; done
 	for run in $(REPORTS); do tools/boot.sh kvm 8 $$run || exit 1; done
 
 clean:
