@@ -22,7 +22,7 @@ use model::{Place, Rules, State, Thing};
 use random::Random;
 use smp_locks::memory::Real;
 use smp_locks::ticket::Ticket;
-use smp_scheduling::sleeping::{Count, SleepingLock};
+use smp_scheduling::sleeping::{Count, SleepingLock, handed};
 use smp_scheduling::way::{
     Both, EVENS, EveningOut, Evens, Fixed, From, Halted, LockHeld, Many, OneQueue, PassedOver,
     Queues, Saved, TAKES, Takes, Taking, WaitedFor, Way, Which, Woken,
@@ -36,18 +36,21 @@ type L = Ticket<Real>;
 enum Wants {
     Free,
     Handed,
+    HandedAfterOne,
     One,
     End(usize),
 }
 
 struct Compared<W: Way, const CPUS: usize, const TASKS: usize> {
     library: Box<Scheduler<Real, L, W, CPUS, TASKS>>,
-    free: Box<SleepingLock<Real, L, CPUS, false>>,
-    handed: Box<SleepingLock<Real, L, CPUS, true>>,
+    free: Box<SleepingLock<Real, L, CPUS, { handed::NEVER }>>,
+    handed: Box<SleepingLock<Real, L, CPUS, { handed::ALWAYS }>>,
+    after_one: Box<SleepingLock<Real, L, CPUS, { handed::AFTER_ONE }>>,
     count: Box<Count<Real, L, CPUS>>,
     rules: Rules,
     free_by_rules: Thing,
     handed_by_rules: Thing,
+    after_one_by_rules: Thing,
     count_by_rules: Thing,
     wants: [Option<Wants>; TASKS],
     /// A number that a task has claimed, and with which it has not started anything yet.
@@ -70,10 +73,12 @@ impl<W: Way, const CPUS: usize, const TASKS: usize> Compared<W, CPUS, TASKS> {
             library,
             free: Box::new(SleepingLock::NEW),
             handed: Box::new(SleepingLock::NEW),
+            after_one: Box::new(SleepingLock::NEW),
             count: Box::new(Count::NEW),
             rules: Rules::new::<W>(CPUS, TASKS, turn),
             free_by_rules: Thing::default(),
             handed_by_rules: Thing::default(),
+            after_one_by_rules: Thing::default(),
             count_by_rules: Thing::default(),
             wants: [None; TASKS],
             claimed: [None; TASKS],
@@ -170,12 +175,13 @@ impl<W: Way, const CPUS: usize, const TASKS: usize> Compared<W, CPUS, TASKS> {
         if moved > 0 {
             // Whom to call was settled in `next`. If that one has halted once more since, it has looked
             // before, and its new note is for others.
+            let (count, ready) = (calls.count(), moved + self.rules.left(cpu));
+            assert!(count <= ready, "left: {ready} ready, calls {count}");
             for other in calls {
                 let of = &mut self.rules.cpus[other];
                 of.called |= of.state == State::Halted;
                 of.noted &= of.halts > self.halts[cpu][other];
             }
-            self.rules.left(cpu);
             return;
         }
         let ready = self.rules.left(cpu);
@@ -267,6 +273,17 @@ impl<W: Way, const CPUS: usize, const TASKS: usize> Compared<W, CPUS, TASKS> {
                     Rules::has_it_or_waits(thing, task, gets),
                 )
             }
+            Wants::HandedAfterOne => {
+                let thing = &mut self.after_one_by_rules;
+                let gets = thing.holder.is_none() || thing.holder == Some(task);
+                if gets {
+                    thing.holder = Some(task);
+                }
+                (
+                    self.after_one.take(here),
+                    Rules::has_it_or_waits(thing, task, gets),
+                )
+            }
             Wants::One => {
                 let thing = &mut self.count_by_rules;
                 let gets = thing.there > 0;
@@ -350,6 +367,17 @@ impl<W: Way, const CPUS: usize, const TASKS: usize> Compared<W, CPUS, TASKS> {
                 ready,
             );
         }
+        if self.after_one_by_rules.holder == Some(task) {
+            let thing = &mut self.after_one_by_rules;
+            let first = (!thing.waits.is_empty()).then(|| thing.waits.remove(0));
+            let again = first.filter(|first| thing.again.contains(first));
+            thing.holder = again;
+            thing.again.retain(|other| Some(*other) != again);
+            thing.woken.extend(first.filter(|_| again.is_none()));
+            let ready = first.map_or(0, |first| self.rules.wake(cpu, first));
+            let calls = self.after_one.give_back(here);
+            self.call(cpu, "gives back, handed over after one", calls, ready);
+        }
     }
 
     fn run(&mut self, here: &Here<'_, Real, L, W, CPUS, TASKS>, cpu: usize) {
@@ -358,8 +386,10 @@ impl<W: Way, const CPUS: usize, const TASKS: usize> Compared<W, CPUS, TASKS> {
             return self.ask(here, cpu, task, wants);
         }
         let holds = |thing: &Thing| thing.holder == Some(task);
-        let has_one = holds(&self.free_by_rules) || holds(&self.handed_by_rules);
-        match self.random.below(16) {
+        let has_one = holds(&self.free_by_rules)
+            || holds(&self.handed_by_rules)
+            || holds(&self.after_one_by_rules);
+        match self.random.below(17) {
             0..3 => self.change(here, cpu, Why::GivesUp),
             3 => self.change(here, cpu, Why::Sleeps),
             4 => {
@@ -389,6 +419,7 @@ impl<W: Way, const CPUS: usize, const TASKS: usize> Compared<W, CPUS, TASKS> {
             10 => self.timer(here, cpu),
             11 if !has_one => self.ask(here, cpu, task, Wants::Free),
             12 if !has_one => self.ask(here, cpu, task, Wants::Handed),
+            16 if !has_one => self.ask(here, cpu, task, Wants::HandedAfterOne),
             13 if !has_one => self.ask(here, cpu, task, Wants::One),
             14 => self.give_one(here, cpu),
             15 if !has_one => {
@@ -560,6 +591,9 @@ ways! {
     EveningOutAgain {
         EVENS: Option<Evens> = Some(Evens { again: true, ..EVENS }),
     }
+    EveningOutByChance {
+        EVENS: Option<Evens> = Some(Evens { around: 2, ..EVENS }),
+    }
     BothOneWord {
         TAKES: Option<Takes> = Some(TAKES),
         EVENS: Option<Evens> = Some(EVENS),
@@ -587,6 +621,7 @@ fn all() -> Vec<Sizes> {
         sizes::<TakingToHalted>("taking-to-halted"),
         sizes::<EveningOut>("evening-out"),
         sizes::<EveningOutAgain>("evening-out-again"),
+        sizes::<EveningOutByChance>("evening-out-by-chance"),
         sizes::<EveningOutToHalted>("evening-out-to-halted"),
         sizes::<Both>("both"),
         sizes::<BothOneWord>("both-one-word"),

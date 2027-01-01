@@ -337,12 +337,15 @@ ways! {
 }
 
 /// Evening out, and so many turns between two looks.
-struct Every<const TURNS: usize, const AGAIN: bool>;
+struct Every<const TURNS: usize, const AROUND: usize, const AGAIN: bool>;
 
-impl<const TURNS: usize, const AGAIN: bool> Way for Every<TURNS, AGAIN> {
+impl<const TURNS: usize, const AROUND: usize, const AGAIN: bool> Way
+    for Every<TURNS, AROUND, AGAIN>
+{
     const QUEUES: Queues = Queues::Each;
     const EVENS: Option<Evens> = Some(Evens {
         every: TURNS,
+        around: AROUND,
         again: AGAIN,
         ..EVENS
     });
@@ -497,35 +500,40 @@ fn main() -> ExitCode {
     }
 
     println!(
-        "\nEvening out with so many turns between two looks, 1000 turns. Again: a task that came from"
+        "\nEvening out with so many turns between two looks, 1000 turns. 2 to 6: by chance, for each CPU"
     );
     println!(
-        "another queue and has not run since may be taken again. Late: each timer comes late, by a random"
+        "and after each look anew. Again: a task that came from another queue and has not run since may be"
     );
     println!(
-        "time up to 1/20 of a turn, mean of 10 runs. Otherwise all turns end at the same moment. The least"
+        "taken again. Late: each timer comes late, by a random time up to 1/20 of a turn, mean of 10 runs."
     );
+    println!("Otherwise all turns end at the same moment. The least");
     println!("and the most that a task got, 1 = equal; moves in 100 turns\n");
     println!("| Turns | 3 on 2 | 5 on 2 | 7 on 2 | 9 on 8 | 17 on 8 |");
     println!("|---|---|---|---|---|---|");
     macro_rules! every {
-        ($again:literal, $late:expr, $($turns:literal)*) => {
+        ($again:literal, $late:expr, $($turns:literal $around:literal)*) => {
             $(println!(
                 "| {}{}{} | {} | {} | {} | {} | {} |",
-                $turns,
+                if $around == 0 {
+                    format!("{}", $turns)
+                } else {
+                    format!("{} to {}", $turns - $around, $turns + $around)
+                },
                 if $again { ", again" } else { "" },
                 if $late > 0 { ", late" } else { "" },
-                shares::<Every<$turns, $again>, 2, 3>(1000, $late),
-                shares::<Every<$turns, $again>, 2, 5>(1000, $late),
-                shares::<Every<$turns, $again>, 2, 7>(1000, $late),
-                shares::<Every<$turns, $again>, 8, 9>(1000, $late),
-                shares::<Every<$turns, $again>, 8, 17>(1000, $late),
+                shares::<Every<$turns, $around, $again>, 2, 3>(1000, $late),
+                shares::<Every<$turns, $around, $again>, 2, 5>(1000, $late),
+                shares::<Every<$turns, $around, $again>, 2, 7>(1000, $late),
+                shares::<Every<$turns, $around, $again>, 8, 9>(1000, $late),
+                shares::<Every<$turns, $around, $again>, 8, 17>(1000, $late),
             );)*
         };
     }
-    every!(false, 0, 1 2 3 4 5 6 7 8);
-    every!(true, 0, 1 2 3 4 5 6 7 8);
-    every!(false, TURN / 20, 1 2 3 4 5 6 7 8);
+    every!(false, 0, 1 0 2 0 3 0 4 0 4 2 5 0 6 0 7 0 8 0);
+    every!(true, 0, 1 0 2 0 3 0 4 0 4 2 5 0 6 0 7 0 8 0);
+    every!(false, TURN / 20, 1 0 2 0 3 0 4 0 4 2 5 0 6 0 7 0 8 0);
 
     println!(
         "\n64 tasks of 1/16 to 32 turns, all started on one CPU, mean of 50 sets. Time until all have"

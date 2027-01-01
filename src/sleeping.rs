@@ -16,24 +16,34 @@ use crate::{Calls, Here};
 /// In `SleepingLock::holder`, below the number. Always there while somebody is in the list.
 const SOMEBODY_WAITS: usize = 1;
 
-/// A lock that is held by a task and not by a CPU: its holder can sleep and be cut off.
-///
-/// If it is not `HANDED` over, it is free as soon as it is given back. Whoever comes first gets it, and
-/// that is often not the one that was woken, which then waits again behind all others. If it is, it
-/// belongs to the one that has waited longest before that one runs.
+/// When a lock is handed over to the one that has waited longest. Then it belongs to that one before it
+/// runs. Otherwise the lock is free when it is given back, and whoever comes first gets it. That is often
+/// not the one that was woken.
+pub mod handed {
+    /// Who was woken and did not get it waits again behind all others.
+    pub const NEVER: u8 = 0;
+    pub const ALWAYS: u8 = 1;
+    /// To one that was woken once and did not get it. That one waits again before all others. So nobody
+    /// is woken more than twice for it.
+    pub const AFTER_ONE: u8 = 2;
+}
+
+/// A lock that is held by a task and not by a CPU: its holder can sleep and be cut off. `HANDED` is one
+/// of `handed`.
 #[repr(align(128))]
-pub struct SleepingLock<M: Memory, L: Lock<M>, const CPUS: usize, const HANDED: bool> {
+pub struct SleepingLock<M: Memory, L: Lock<M>, const CPUS: usize, const HANDED: u8> {
     /// Number of the task, + 1, times 2. Or none. And `SOMEBODY_WAITS`.
     holder: M::Word,
     waiters: Waiters<M, L, CPUS>,
 }
 
-impl<M: Memory, L: Lock<M>, const CPUS: usize, const HANDED: bool>
-    SleepingLock<M, L, CPUS, HANDED>
-{
-    pub const NEW: Self = Self {
-        holder: M::Word::ZERO,
-        waiters: Waiters::NEW,
+impl<M: Memory, L: Lock<M>, const CPUS: usize, const HANDED: u8> SleepingLock<M, L, CPUS, HANDED> {
+    pub const NEW: Self = {
+        assert!(HANDED <= handed::AFTER_ONE);
+        Self {
+            holder: M::Word::ZERO,
+            waiters: Waiters::NEW,
+        }
     };
 
     pub fn take<W: Way, const TASKS: usize>(&self, here: &Here<'_, M, L, W, CPUS, TASKS>) -> bool {
@@ -48,11 +58,17 @@ impl<M: Memory, L: Lock<M>, const CPUS: usize, const HANDED: bool>
         &self,
         here: &Here<'_, M, L, W, CPUS, TASKS>,
     ) -> bool {
-        self.holder.load(Relaxed) == 0
+        let gets = self.holder.load(Relaxed) == 0
             && self
                 .holder
                 .compare_exchange(0, number(here), Acquire, Relaxed)
-                .is_ok()
+                .is_ok();
+        if gets && HANDED == handed::AFTER_ONE {
+            // Nobody waited any more when it was given back the last time, so it can be one that was
+            // woken.
+            self.waiters.forget(here);
+        }
+        gets
     }
 
     /// Whether somebody has it and runs on a CPU right now. As long as that is so it can come free
@@ -75,15 +91,24 @@ impl<M: Memory, L: Lock<M>, const CPUS: usize, const HANDED: bool>
         &self,
         here: &Here<'_, M, L, W, CPUS, TASKS>,
     ) -> Calls {
-        if HANDED {
+        if HANDED != handed::NEVER {
             let me = number(here);
             if (self.holder.compare_exchange(me, 0, Release, Relaxed)).is_ok() {
                 return Calls::NOBODY;
             }
             // Nobody else writes it now: who wants to note something does it behind the same lock, and
             // finds it noted.
-            return self.waiters.wake_first_and(here, |first| {
-                let next = first.map_or(0, |task| ((task + 1) * 2) | SOMEBODY_WAITS);
+            return self.waiters.wake_first_and(here, |first, again| {
+                let next = match first {
+                    None => 0,
+                    Some(task) if again || HANDED == handed::ALWAYS => {
+                        ((task + 1) * 2) | SOMEBODY_WAITS
+                    }
+                    Some(task) => {
+                        self.waiters.comes_first(here, task);
+                        SOMEBODY_WAITS
+                    }
+                };
                 self.holder.store(next, Release);
             });
         }
@@ -92,7 +117,7 @@ impl<M: Memory, L: Lock<M>, const CPUS: usize, const HANDED: bool>
         if old & SOMEBODY_WAITS == 0 {
             return Calls::NOBODY;
         }
-        self.waiters.wake_first_and(here, |first| {
+        self.waiters.wake_first_and(here, |first, _| {
             // Only here it is taken away, behind the same lock behind which it is made.
             if first.is_none() && self.holder.load(Relaxed) & SOMEBODY_WAITS != 0 {
                 self.holder
@@ -156,7 +181,7 @@ impl<M: Memory, L: Lock<M>, const CPUS: usize> Count<M, L, CPUS> {
 
     pub fn give<W: Way, const TASKS: usize>(&self, here: &Here<'_, M, L, W, CPUS, TASKS>) -> Calls {
         // SAFETY: as above.
-        self.waiters.wake_first_and(here, |_| unsafe {
+        self.waiters.wake_first_and(here, |_, _| unsafe {
             self.there.write(self.there.read() + 1);
         })
     }

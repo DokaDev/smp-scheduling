@@ -14,7 +14,7 @@ use std::sync::atomic::Ordering::{AcqRel, Acquire, Relaxed, Release};
 
 use smp_locks::Lock;
 use smp_locks::memory::{Memory, Plain, Word};
-use smp_scheduling::sleeping::{Count, SleepingLock};
+use smp_scheduling::sleeping::{Count, SleepingLock, handed};
 use smp_scheduling::waiters::Waiters;
 use smp_scheduling::way::Way;
 use smp_scheduling::{Calls, Here, Next, Scheduler, Time, Why};
@@ -94,6 +94,7 @@ pub enum How {
 pub enum After {
     Free,
     HandedOver,
+    HandedOverAfterOne,
 }
 
 /// What a task does after a step.
@@ -110,8 +111,9 @@ pub struct Machine<W: Way, const CPUS: usize, const TASKS: usize> {
     steps: [Steps; TASKS],
     scheduler: Scheduler<Explored, L, W, CPUS, TASKS>,
     waiters: Waiters<Explored, L, CPUS>,
-    free: SleepingLock<Explored, L, CPUS, false>,
-    handed: SleepingLock<Explored, L, CPUS, true>,
+    free: SleepingLock<Explored, L, CPUS, { handed::NEVER }>,
+    handed: SleepingLock<Explored, L, CPUS, { handed::ALWAYS }>,
+    after_one: SleepingLock<Explored, L, CPUS, { handed::AFTER_ONE }>,
     added: Alone,
     count: Count<Explored, L, CPUS>,
     there: Shared,
@@ -121,6 +123,8 @@ pub struct Machine<W: Way, const CPUS: usize, const TASKS: usize> {
     ended: Shared,
     /// The task that CPU 0 runs at the start.
     begins: Option<usize>,
+    /// Whether time stands still: a CPU that halts waits for a message although its timer is set.
+    still: bool,
     /// How many others have halted then.
     halted: usize,
     /// Whether all tasks end, or wait for good and somebody notices that. `None`: nobody looks.
@@ -142,6 +146,7 @@ impl<W: Way, const CPUS: usize, const TASKS: usize> Machine<W, CPUS, TASKS> {
             waiters: Waiters::NEW,
             free: SleepingLock::NEW,
             handed: SleepingLock::NEW,
+            after_one: SleepingLock::NEW,
             added: Alone::ZERO,
             count: Count::NEW,
             there: Shared::ZERO,
@@ -150,6 +155,7 @@ impl<W: Way, const CPUS: usize, const TASKS: usize> Machine<W, CPUS, TASKS> {
             messages: [const { Shared::ZERO }; CPUS],
             ended: Shared::ZERO,
             begins: None,
+            still: false,
             halted: 0,
             ends: None,
             noticed: Shared::ZERO,
@@ -200,6 +206,16 @@ impl<W: Way, const CPUS: usize, const TASKS: usize> Machine<W, CPUS, TASKS> {
         machine
     }
 
+    /// Time stands still. Otherwise a CPU that has set a timer goes on without a message, and one that is
+    /// missing is not noticed. Turns have a length here, so nobody compares its queue with others either.
+    pub fn still(self) -> Self {
+        self.scheduler.set_turn(1);
+        Self {
+            still: true,
+            ..self
+        }
+    }
+
     /// Every CPU that halts looks whether all only wait.
     pub fn watched(steps: [Steps; TASKS], ends: bool) -> Self {
         Self {
@@ -223,7 +239,7 @@ impl<W: Way, const CPUS: usize, const TASKS: usize> Machine<W, CPUS, TASKS> {
     /// Returns what time it is afterwards. Each CPU has a clock of its own, which goes on only here: up
     /// to the time for which the timer is set.
     fn halt(&self, here: &Here<'_, Explored, L, W, CPUS, TASKS>, me: usize, now: Time) -> Time {
-        if let Some(time) = here.due() {
+        if let Some(time) = here.due().filter(|_| !self.still) {
             let now = now.max(time);
             self.send(here.timer(now).calls);
             return now;
@@ -327,8 +343,12 @@ impl<W: Way, const CPUS: usize, const TASKS: usize> Machine<W, CPUS, TASKS> {
             Step::GiveNumberBack(other) => self.send(here.give_back(other)),
             Step::Take(After::Free) => return unless(self.free.take(here)),
             Step::Take(After::HandedOver) => return unless(self.handed.take(here)),
+            Step::Take(After::HandedOverAfterOne) => return unless(self.after_one.take(here)),
             Step::GiveBack(After::Free) => self.send(self.free.give_back(here)),
             Step::GiveBack(After::HandedOver) => self.send(self.handed.give_back(here)),
+            Step::GiveBack(After::HandedOverAfterOne) => {
+                self.send(self.after_one.give_back(here));
+            }
             Step::LoopThenTake => {
                 while self.free.holder_runs(here) {
                     Explored::pause();

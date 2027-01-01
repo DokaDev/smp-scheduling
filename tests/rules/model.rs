@@ -35,6 +35,9 @@ pub struct Cpu {
     pub noted: bool,
     began: Time,
     compared: Time,
+    /// Turns from then until it compares again, and the state of the generator for that.
+    distance: usize,
+    chance: u64,
     /// It is on another stack, and `left` has to come first.
     pub switched: bool,
     /// How often it has noted that.
@@ -62,6 +65,10 @@ pub struct Thing {
     pub holder: Option<usize>,
     pub there: usize,
     pub waits: Vec<usize>,
+    /// For the lock that is handed over after one wakeup in vain: who was woken and has not come back yet,
+    /// and who waits again.
+    pub woken: Vec<usize>,
+    pub again: Vec<usize>,
 }
 
 pub struct Rules {
@@ -92,6 +99,8 @@ impl Rules {
             moved: 0,
             began: 0,
             compared: 0,
+            distance: W::EVENS.map_or(0, |evens| evens.every),
+            chance: 0,
             sleepers: Vec::new(),
         };
         let task = Task {
@@ -192,9 +201,12 @@ impl Rules {
     fn take(&mut self, cpu: usize, why: Why, now: Time) -> Option<usize> {
         let own = self.own(cpu);
         if let Some(evens) = self.evens
-            && now >= self.cpus[cpu].compared + evens.every * self.turn
+            && now >= self.cpus[cpu].compared + self.cpus[cpu].distance * self.turn
         {
             self.cpus[cpu].compared = now;
+            if evens.around > 0 {
+                self.cpus[cpu].distance = self.draw(cpu, evens);
+            }
             self.even_out(cpu, why, evens);
         }
         if self.queues[own].is_empty()
@@ -220,6 +232,20 @@ impl Rules {
     }
 
     /// Each of the others is taken to run one task more than lie in its queue.
+    /// From `every - around` to `every + around`. Xorshift with a product at the end, each CPU has its own.
+    fn draw(&mut self, cpu: usize, evens: Evens) -> usize {
+        const FACTOR: u64 = 0x2545_f491_4f6c_dd1d;
+        let state = &mut self.cpus[cpu].chance;
+        if *state == 0 {
+            *state = FACTOR.wrapping_mul(cpu as u64 + 1);
+        }
+        *state ^= *state >> 12;
+        *state ^= *state << 25;
+        *state ^= *state >> 27;
+        let drawn = state.wrapping_mul(FACTOR) >> 32;
+        evens.every - evens.around + drawn as usize % (2 * evens.around + 1)
+    }
+
     fn even_out(&mut self, cpu: usize, why: Why, evens: Evens) {
         let Some(other) = self.longest(cpu) else {
             return;
@@ -386,7 +412,7 @@ impl Rules {
         let of = &self.cpus[cpu];
         let compares = match (of.state, self.evens) {
             (State::Runs, _) => Some(of.began + self.turn),
-            (_, Some(evens)) if self.takes.is_none() => Some(of.compared + evens.every * self.turn),
+            (_, Some(_)) if self.takes.is_none() => Some(of.compared + of.distance * self.turn),
             _ => None,
         };
         let wakes = of.sleepers.first().map(|(time, _)| *time);
@@ -419,11 +445,17 @@ impl Rules {
         self.cpus.iter().any(here)
     }
 
-    /// `free` says whether the task gets it, if nobody has given it to it already.
+    /// `gets` says whether the task gets it, if nobody has given it to it already.
     pub fn has_it_or_waits(thing: &mut Thing, task: usize, gets: bool) -> bool {
         let noted = thing.waits.contains(&task);
+        let was_woken = thing.woken.contains(&task);
+        thing.woken.retain(|other| *other != task);
         if gets {
             thing.waits.retain(|other| *other != task);
+            thing.again.retain(|other| *other != task);
+        } else if was_woken {
+            thing.waits.insert(0, task);
+            thing.again.push(task);
         } else if !noted {
             thing.waits.push(task);
         }

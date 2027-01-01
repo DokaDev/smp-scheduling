@@ -17,6 +17,13 @@ use crate::scheduler::Apart;
 use crate::way::Way;
 use crate::{Calls, Here};
 
+/// What is noted about a task. Below `WAITS` it is in no list.
+const NOTHING: usize = 0;
+/// It was woken, and if it does not get what it waited for it waits before all others.
+const COMES_FIRST: usize = 1;
+const WAITS: usize = 2;
+const WAITS_AGAIN: usize = WAITS + COMES_FIRST;
+
 #[repr(align(128))]
 pub struct Waiters<M: Memory, L: Lock<M>, const CPUS: usize> {
     lock: L,
@@ -47,15 +54,22 @@ impl<M: Memory, L: Lock<M>, const CPUS: usize> Waiters<M, L, CPUS> {
         let task = here.running().expect("a task waits");
         self.locked(here.cpu(), |tasks| {
             let waits = !there();
+            let links = |task| here.waits(task);
             // SAFETY: behind the lock, and a task waits in one list at a time.
             unsafe {
-                if waits != here.is_noted(task) {
-                    if waits {
-                        tasks.append(|task| here.waits(task), task);
+                let noted = here.noted(task);
+                if waits && noted < WAITS {
+                    if noted == COMES_FIRST {
+                        tasks.prepend(links, task);
                     } else {
-                        tasks.take_out(|task| here.waits(task), task);
+                        tasks.append(links, task);
                     }
-                    here.note(task, waits);
+                    here.note(task, noted + WAITS);
+                } else if !waits && noted != NOTHING {
+                    if noted >= WAITS {
+                        tasks.take_out(links, task);
+                    }
+                    here.note(task, NOTHING);
                 }
             }
             waits
@@ -68,10 +82,10 @@ impl<M: Memory, L: Lock<M>, const CPUS: usize> Waiters<M, L, CPUS> {
         let task = here.running().expect("a task waits");
         // SAFETY: behind the lock.
         self.locked(here.cpu(), |tasks| unsafe {
-            let noted = here.is_noted(task);
+            let noted = here.noted(task) >= WAITS;
             if noted {
                 tasks.take_out(|task| here.waits(task), task);
-                here.note(task, false);
+                here.note(task, NOTHING);
             }
             noted
         })
@@ -82,14 +96,15 @@ impl<M: Memory, L: Lock<M>, const CPUS: usize> Waiters<M, L, CPUS> {
         &self,
         here: &Here<'_, M, L, W, CPUS, TASKS>,
     ) -> Calls {
-        self.wake_first_and(here, |_| ())
+        self.wake_first_and(here, |_, _| ())
     }
 
-    /// The same. Who it is, if anybody waits, is told behind the lock of the list.
+    /// The same. Who it is, if anybody waits, and whether it was woken before in vain, is told behind the
+    /// lock of the list.
     pub(crate) fn wake_first_and<W: Way, const TASKS: usize>(
         &self,
         here: &Here<'_, M, L, W, CPUS, TASKS>,
-        tell: impl FnOnce(Option<usize>),
+        tell: impl FnOnce(Option<usize>, bool),
     ) -> Calls {
         match self.take_first(here, tell) {
             Some(task) => here.wake(task),
@@ -105,7 +120,7 @@ impl<M: Memory, L: Lock<M>, const CPUS: usize> Waiters<M, L, CPUS> {
         let mut calls = Calls::NOBODY;
         // At most as many as there are tasks: one that is woken can come back at once.
         for _ in 0..TASKS {
-            match self.take_first(here, |_| ()) {
+            match self.take_first(here, |_, _| ()) {
                 Some(task) => calls = calls.and(here.wake(task)),
                 None => break,
             }
@@ -116,17 +131,36 @@ impl<M: Memory, L: Lock<M>, const CPUS: usize> Waiters<M, L, CPUS> {
     fn take_first<W: Way, const TASKS: usize>(
         &self,
         here: &Here<'_, M, L, W, CPUS, TASKS>,
-        tell: impl FnOnce(Option<usize>),
+        tell: impl FnOnce(Option<usize>, bool),
     ) -> Option<usize> {
         // SAFETY: behind the lock.
         self.locked(here.cpu(), |tasks| unsafe {
             let first = tasks.take_first(|task| here.waits(task));
+            let mut again = false;
             if let Some(task) = first {
-                here.note(task, false);
+                again = here.noted(task) == WAITS_AGAIN;
+                here.note(task, NOTHING);
             }
-            tell(first);
+            tell(first, again);
             first
         })
+    }
+
+    /// For a task that was just taken out, behind the same lock. It has to come back with `enter_unless`
+    /// or to `forget` this.
+    pub(crate) fn comes_first<W: Way, const TASKS: usize>(
+        &self,
+        here: &Here<'_, M, L, W, CPUS, TASKS>,
+        task: usize,
+    ) {
+        // SAFETY: behind the lock.
+        unsafe { here.note(task, COMES_FIRST) };
+    }
+
+    /// The running task is in no list, and does not come back.
+    pub(crate) fn forget<W: Way, const TASKS: usize>(&self, here: &Here<'_, M, L, W, CPUS, TASKS>) {
+        // SAFETY: others write this only while the task is in a list.
+        unsafe { here.note(here.running().expect("a task waited"), NOTHING) };
     }
 
     fn locked<R>(&self, cpu: usize, work: impl FnOnce(&List<M>) -> R) -> R {

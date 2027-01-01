@@ -49,10 +49,13 @@ pub struct Evens {
     /// After an even number of turns that is the one that came last, each time, and the other one shares
     /// for ever. After an odd number it is the other one.
     pub every: usize,
+    /// So many turns more or less, by chance, and anew after each time. Then no task is the one that
+    /// shares for ever. Less than `every`.
+    pub around: usize,
     /// It takes half of the difference, rounded down but at least one, if the difference is at least so
     /// much. With 1 a task that is too many goes round, with 2 it stays where it is. With more a CPU that
-    /// has nothing to do never gets a single task that waits. What a CPU runs
-    /// counts too. That of the others cannot be seen: each is taken to run one.
+    /// has nothing to do never gets a single task that waits. What a CPU runs counts too. That of the
+    /// others cannot be seen: each is taken to run one.
     pub from: usize,
     /// Whether it takes tasks too that came from another queue and have not run since. Then a task can go
     /// from queue to queue for ever and never run. If not, only a CPU that has nothing else takes them.
@@ -179,6 +182,7 @@ pub const TAKES: Takes = Takes {
 
 pub const EVENS: Evens = Evens {
     every: 4,
+    around: 0,
     from: 1,
     again: false,
 };

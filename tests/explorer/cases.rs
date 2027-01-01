@@ -8,7 +8,7 @@ use smp_scheduling::way::{
 };
 
 use crate::flows::Case;
-use crate::machine::After::{Free, HandedOver};
+use crate::machine::After::{Free, HandedOver, HandedOverAfterOne};
 use crate::machine::How::{AtOnce, Counted, LookThenNote, NoteThenLook};
 use crate::machine::Step::{
     Add, Claim, Get, Give, GiveBack, GiveNumberBack, GiveOne, GiveUp, LoopThenTake, LoopUntil, Set,
@@ -122,13 +122,13 @@ fn begun<W: Way, const CPUS: usize, const TASKS: usize>(
 /// The one that wakes keeps its CPU until the other one has run: no other CPU may stay halted.
 const NO_CPU_TO_SPARE: [Steps; 2] = [&[Sleep, Set], &[Wake(0), LoopUntil(1)]];
 
-/// The same with two that are woken.
 /// All keep their CPU until every one of them has run.
 const EACH_KEEPS: [Steps; 3] = [
     &[Sleep, Set, LoopUntil(2)],
     &[Sleep, Set, LoopUntil(2)],
     &[Wake(0), Wake(1), LoopUntil(2)],
 ];
+/// As `NO_CPU_TO_SPARE`, with two that are woken.
 const NO_CPU_TO_SPARE_3: [Steps; 3] = [
     &[Sleep, Set],
     &[Sleep, Set],
@@ -267,7 +267,11 @@ fn evening_out<W: Way, const TASKS: usize>() -> Vec<Named> {
     let fits = |case: &Named| {
         case.name.starts_with("2 CPUs") && (TASKS > 2 || !case.name.starts_with("2 CPUs, 3"))
     };
-    let cases = shared::<W>().into_iter().filter(fits);
+    let still = named("2 CPUs, no CPU to spare, time stands still", || {
+        let steps: [Steps; 2] = [&[Wake(1), LoopUntil(1)], &[Sleep, Set]];
+        Box::new(Machine::<W, 2, 2>::started(steps, |task| task).still())
+    });
+    let cases = shared::<W>().into_iter().filter(fits).chain([still]);
     cases.map(Named::only_x86).collect()
 }
 
@@ -339,6 +343,15 @@ fn sleeping() -> Vec<Named> {
         Add,
         GiveBack(HandedOver),
     ];
+    const AFTER_ONE: Steps = &[Take(HandedOverAfterOne), Add, GiveBack(HandedOverAfterOne)];
+    const AFTER_ONE_TWICE: Steps = &[
+        Take(HandedOverAfterOne),
+        Add,
+        GiveBack(HandedOverAfterOne),
+        Take(HandedOverAfterOne),
+        Add,
+        GiveBack(HandedOverAfterOne),
+    ];
     const LOOPS: Steps = &[LoopThenTake, Add, GiveBack(Free)];
     let watched = |name, steps, ends| {
         named(name, move || {
@@ -360,6 +373,36 @@ fn sleeping() -> Vec<Named> {
             [
                 &[Take(HandedOver), GiveUp, Add, GiveBack(HandedOver)],
                 HANDED,
+            ],
+        ),
+        tasks::<OneQueue, 2, 2>("handed over after one, 2 tasks", [AFTER_ONE; 2]),
+        tasks::<OneQueue, 2, 3>("handed over after one, 3 tasks", [AFTER_ONE; 3]),
+        tasks::<OneQueue, 2, 2>(
+            "handed over after one, one takes it twice",
+            [AFTER_ONE_TWICE, AFTER_ONE],
+        ),
+        tasks::<OneQueue, 2, 2>(
+            "handed over after one, gives up with it",
+            [
+                &[
+                    Take(HandedOverAfterOne),
+                    GiveUp,
+                    Add,
+                    GiveBack(HandedOverAfterOne),
+                ],
+                AFTER_ONE,
+            ],
+        ),
+        tasks::<OneQueue, 2, 2>(
+            "handed over after one, one wakeup too many",
+            [
+                AFTER_ONE,
+                &[
+                    Take(HandedOverAfterOne),
+                    Add,
+                    Wake(0),
+                    GiveBack(HandedOverAfterOne),
+                ],
             ],
         ),
         tasks::<ShowsRunning, 2, 2>("loops, 2 tasks", [LOOPS; 2]),
@@ -410,7 +453,7 @@ fn sleeping() -> Vec<Named> {
 }
 
 /// Each with more than 300,000 states.
-const LARGE: [(&str, &str); 21] = [
+const LARGE: [(&str, &str); 22] = [
     ("one-queue", "3 CPUs, each keeps its CPU"),
     ("passed-over", "3 CPUs, each keeps its CPU"),
     ("waited-for", "3 CPUs, each keeps its CPU"),
@@ -431,6 +474,7 @@ const LARGE: [(&str, &str); 21] = [
     ("both", "2 CPUs, there and back"),
     ("both", "2 CPUs, there and back, spread"),
     ("waiters", "two wait, note, then look"),
+    ("sleeping", "free, 3 tasks"),
     ("sleeping", "handed over, 3 tasks"),
 ];
 

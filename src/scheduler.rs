@@ -27,6 +27,9 @@ const USED: usize = 1;
 const AWAITED: usize = 2;
 const HANDED_OVER: usize = 1;
 
+/// Factor of the generator for the time between two comparisons. The upper half of the product is used.
+const MIXES: usize = 0x2545_f491_4f6c_dd1d;
+
 /// What `left` does with a task. In `Cpu::leaves` it stands below the number.
 const PUT_BACK: usize = 1;
 const PUT_TO_SLEEP: usize = 2;
@@ -73,6 +76,8 @@ struct Cpu<M: Memory> {
     began: M::Plain,
     /// When this CPU last compared its queue with the others.
     evened: M::Plain,
+    /// State of its generator, if the time between is by chance. 0 before the first time.
+    chance: M::Plain,
     /// The task that `left` is about, times `KINDS`, and what becomes of it. Or 0.
     leaves: M::Plain,
     /// What `left` returns beside its own.
@@ -121,6 +126,9 @@ impl<M: Memory, L: Lock<M>, W: Way, const CPUS: usize, const TASKS: usize>
         let each = matches!(W::QUEUES, Queues::Each);
         let moves = W::TAKES.is_some() || W::EVENS.is_some();
         assert!(each || !moves, "nobody to take from");
+        if let Some(evens) = W::EVENS {
+            assert!(evens.around < evens.every, "no time between");
+        }
         assert!(
             moves || matches!(W::WOKEN, Woken::WhereItRan),
             "a task that stays where it was started is woken there"
@@ -144,6 +152,7 @@ impl<M: Memory, L: Lock<M>, W: Way, const CPUS: usize, const TASKS: usize>
                     running: M::Plain::ZERO,
                     began: M::Plain::ZERO,
                     evened: M::Plain::ZERO,
+                    chance: M::Plain::ZERO,
                     leaves: M::Plain::ZERO,
                     calls: M::Plain::ZERO,
                     sleepers: M::Plain::ZERO,
@@ -550,20 +559,20 @@ impl<M: Memory, L: Lock<M>, W: Way, const CPUS: usize, const TASKS: usize>
         &self.all.tasks[task].waits
     }
 
-    /// Whether a task is in a list of those who wait.
+    /// Whether a task is in a list of those who wait, as `waiters` writes it down.
     ///
     /// # Safety
     /// This CPU holds the lock of the only list in which the task can be.
-    pub(crate) unsafe fn is_noted(&self, task: usize) -> bool {
+    pub(crate) unsafe fn noted(&self, task: usize) -> usize {
         // SAFETY: the caller sees to it.
-        unsafe { self.all.tasks[task].noted.read() != 0 }
+        unsafe { self.all.tasks[task].noted.read() }
     }
 
     /// # Safety
     /// As above.
-    pub(crate) unsafe fn note(&self, task: usize, noted: bool) {
+    pub(crate) unsafe fn note(&self, task: usize, noted: usize) {
         // SAFETY: the caller sees to it.
-        unsafe { self.all.tasks[task].noted.write(usize::from(noted)) };
+        unsafe { self.all.tasks[task].noted.write(noted) };
     }
 
     pub(crate) fn is_on_a_cpu(&self, task: usize) -> bool {
@@ -595,8 +604,40 @@ impl<M: Memory, L: Lock<M>, W: Way, const CPUS: usize, const TASKS: usize>
 
     /// When this CPU compares its queue with the others again.
     fn evens_at(&self) -> Option<Time> {
+        let evens = W::EVENS?;
         // SAFETY: only this CPU uses it.
-        W::EVENS.map(|evens| self.turns_after(unsafe { self.me().evened.read() }, evens.every))
+        let evened = unsafe { self.me().evened.read() };
+        Some(self.turns_after(evened, self.turns_between(evens)))
+    }
+
+    fn turns_between(&self, evens: Evens) -> usize {
+        if evens.around == 0 {
+            return evens.every;
+        }
+        // SAFETY: as above.
+        match unsafe { self.me().chance.read() } {
+            0 => evens.every,
+            state => {
+                let by_chance = (state.wrapping_mul(MIXES) >> 32) % (2 * evens.around + 1);
+                evens.every - evens.around + by_chance
+            }
+        }
+    }
+
+    /// The next state of the generator of this CPU, a xorshift. Each CPU begins with another one.
+    fn draw(&self) {
+        let chance = &self.me().chance;
+        // SAFETY: only this CPU uses it.
+        unsafe {
+            let mut state = match chance.read() {
+                0 => (self.cpu + 1).wrapping_mul(MIXES),
+                state => state,
+            };
+            state ^= state >> 12;
+            state ^= state << 25;
+            state ^= state >> 27;
+            chance.write(state);
+        }
     }
 
     /// A message for this CPU, unless it is the own one: that looks again anyway.
@@ -643,6 +684,9 @@ impl<M: Memory, L: Lock<M>, W: Way, const CPUS: usize, const TASKS: usize>
         {
             // SAFETY: only this CPU uses it.
             unsafe { self.me().evened.write(now) };
+            if evens.around > 0 {
+                self.draw();
+            }
             let first = self.even_out(evens, why);
             if first.is_some() {
                 return first;
@@ -939,9 +983,10 @@ impl<M: Memory, L: Lock<M>, W: Way, const CPUS: usize, const TASKS: usize>
             Halted::EachAsked => self.me().halted.0.store(1, Relaxed),
             Halted::OneWord => {
                 let before = self.all.halted.0.fetch_add(self.bit(), Relaxed);
-                debug_assert!(
+                assert!(
                     before & self.bit() == 0,
-                    "the sum is the bit of the next CPU"
+                    "CPU {} halts twice without `next`, the sum is the bit of the next CPU",
+                    self.cpu
                 );
             }
         }
