@@ -74,6 +74,7 @@ pub struct Part {
 
 /// Two accesses to the registers of a task that nothing orders.
 const TWO_ON_ONE_STACK: &str = "nothing orders that and another access";
+const NOT_ITS_LOCK: &str = "gives back a lock that it does not have";
 /// Nobody can go on, and the first CPU waits for the second one in the library.
 const IN_A_CIRCLE: &str = "nobody can go on: CPU 0 waits at src/scheduler.rs";
 
@@ -328,6 +329,12 @@ fn orders() -> Vec<Named> {
         tasks::<WaitedFor, 2, 2>("waited for, give up", GIVE_UP),
         begun::<Taking, 2, 2>("taking, no CPU to spare", NO_CPU_TO_SPARE, 0),
         tasks::<TakingHalf, 2, 3>("taking half, takes two", [&[LoopUntil(1)], &[Set], &[]]),
+        // The same by a CPU whose task has just ended.
+        named("taking half, ends, takes two", || {
+            let steps: [Steps; 4] = [&[], &[LoopUntil(1)], &[Set], &[]];
+            let on = |task| usize::from(task == 0);
+            Box::new(Machine::<TakingHalf, 2, 4>::started(steps, on))
+        }),
         begun::<TakingOneWord, 2, 2>("taking, one word, no CPU to spare", NO_CPU_TO_SPARE, 0),
         begun::<TakingToHalted, 2, 2>("taking, to halted, no CPU to spare", NO_CPU_TO_SPARE, 0),
     ]
@@ -626,6 +633,19 @@ pub fn parts() -> Vec<Part> {
                     [&[SleepUntil(1)], &[Wake(0)]],
                 )
                 .wrong("is still in a list of times"),
+                tasks::<OneQueue, 2, 2>(
+                    "free, one gives it back that does not have it",
+                    [&[Take(Free), GiveUp, GiveBack(Free)], &[GiveBack(Free)]],
+                )
+                .wrong(NOT_ITS_LOCK),
+                tasks::<OneQueue, 2, 2>(
+                    "handed over, one gives it back that does not have it",
+                    [
+                        &[Take(HandedOver), GiveUp, GiveBack(HandedOver)],
+                        &[GiveBack(HandedOver)],
+                    ],
+                )
+                .wrong(NOT_ITS_LOCK),
                 // In this one and the next two a task is ready, and the CPU that could run it has halted.
                 // The other CPU runs a task that waits until that one has run.
                 tasks::<NotesTooLate, 2, 2>("notes after the last look", NO_CPU_TO_SPARE)

@@ -201,7 +201,8 @@ impl<M: Memory, L: Lock<M>, W: Way, const CPUS: usize, const TASKS: usize>
         }
     }
 
-    /// For a report. Waits for no lock. A number that was claimed and not started counts as ready.
+    /// For a report. Waits for no lock. A number that was claimed and not started counts as ready. If a CPU
+    /// has stopped in the last steps of `left`, its task can be farther than this says.
     ///
     /// # Safety
     /// All other CPUs have stopped, wherever that was.
@@ -210,15 +211,19 @@ impl<M: Memory, L: Lock<M>, W: Way, const CPUS: usize, const TASKS: usize>
         if of.used.load(Relaxed) == FREE {
             return Place::Free;
         }
-        for (number, cpu) in self.cpus.iter().enumerate() {
-            // SAFETY: nobody writes it, as the caller says.
-            let (leaves, running) = unsafe { (cpu.leaves.read(), cpu.running.read()) };
-            if leaves != 0 && leaves / KINDS == task {
-                return Place::Leaves(number);
-            }
-            if running == task + 1 {
-                return Place::Runs(number);
-            }
+        // SAFETY: nobody writes them, as the caller says.
+        let runs = |cpu: &Cpu<M>| unsafe { cpu.running.read() == task + 1 };
+        let leaves = |cpu: &Cpu<M>| {
+            // SAFETY: as above.
+            let leaves = unsafe { cpu.leaves.read() };
+            leaves != 0 && leaves / KINDS == task
+        };
+        // First who runs it: at the end of `left` another CPU can have it already.
+        if let Some(cpu) = self.cpus.iter().position(runs) {
+            return Place::Runs(cpu);
+        }
+        if let Some(cpu) = self.cpus.iter().position(leaves) {
+            return Place::Leaves(cpu);
         }
         if of.wakeups.load(Relaxed) == ASLEEP {
             Place::Sleeps
@@ -366,37 +371,42 @@ impl<M: Memory, L: Lock<M>, W: Way, const CPUS: usize, const TASKS: usize>
         let me = self.me();
         // SAFETY: only this CPU uses what belongs to it.
         let (leaves, kept) = unsafe {
-            let before = (me.leaves.read(), Calls(me.calls.read()));
-            me.leaves.write(0);
-            if !before.1.is_empty() {
+            let kept = Calls(me.calls.read());
+            if !kept.is_empty() {
                 me.calls.write(0);
             }
-            before
+            (me.leaves.read(), kept)
         };
         if leaves == 0 {
             return kept;
         }
         let (task, then) = (leaves / KINDS, leaves % KINDS);
-        if matches!(W::SAVED, Saved::PutBackByLeft) {
+        let calls = if matches!(W::SAVED, Saved::PutBackByLeft) {
             if W::SHOWS_RUNNING {
                 self.all.tasks[task].entered.store(0, Relaxed);
             }
-            return kept.and(match then {
+            match then {
                 SET_FREE => self.set_free(task),
                 PUT_TO_SLEEP if self.falls_asleep(task) => Calls::NOBODY,
                 _ => self.put(task, self.cpu),
-            });
-        }
-        // Everything else was done by `change`.
-        if matches!(W::SAVED, Saved::LockHeld) {
-            self.unlock(self.queue());
-        }
-        // Release: the registers are saved.
-        self.all.tasks[task].entered.store(0, Release);
-        if then == SET_FREE && !matches!(W::SAVED, Saved::NotLookedAt) {
-            return kept.and(self.set_free(task));
-        }
-        kept
+            }
+        } else {
+            // Everything else was done by `change`.
+            if matches!(W::SAVED, Saved::LockHeld) {
+                self.unlock(self.queue());
+            }
+            // Release: the registers are saved.
+            self.all.tasks[task].entered.store(0, Release);
+            if then == SET_FREE && !matches!(W::SAVED, Saved::NotLookedAt) {
+                self.set_free(task)
+            } else {
+                Calls::NOBODY
+            }
+        };
+        // Last, so that `place` finds the task as long as this CPU waits for a lock above.
+        // SAFETY: as above.
+        unsafe { me.leaves.write(0) };
+        kept.and(calls)
     }
 
     /// One wakeup for this task. If it sleeps, it is ready now. Otherwise the wakeup counts the next

@@ -93,8 +93,9 @@ impl<M: Memory, L: Lock<M>, const CPUS: usize, const HANDED: u8> SleepingLock<M,
     ) -> Calls {
         if HANDED != handed::NEVER {
             let me = number(here);
-            if (self.holder.compare_exchange(me, 0, Release, Relaxed)).is_ok() {
-                return Calls::NOBODY;
+            match self.holder.compare_exchange(me, 0, Release, Relaxed) {
+                Ok(_) => return Calls::NOBODY,
+                Err(old) => had_it(old, me),
             }
             // Nobody else writes it now: who wants to note something does it behind the same lock, and
             // finds it noted.
@@ -113,7 +114,9 @@ impl<M: Memory, L: Lock<M>, const CPUS: usize, const HANDED: u8> SleepingLock<M,
             });
         }
         // The note stays, so nobody takes it the short way and loses it.
-        let old = self.holder.fetch_add(number(here).wrapping_neg(), Release);
+        let me = number(here);
+        let old = self.holder.fetch_add(me.wrapping_neg(), Release);
+        had_it(old, me);
         if old & SOMEBODY_WAITS == 0 {
             return Calls::NOBODY;
         }
@@ -145,6 +148,15 @@ impl<M: Memory, L: Lock<M>, const CPUS: usize, const HANDED: u8> SleepingLock<M,
             }
         }
     }
+}
+
+/// `old` is what was there when the task `me` gave it back.
+fn had_it(old: usize, me: usize) {
+    let task = me / 2 - 1;
+    assert!(
+        old & !SOMEBODY_WAITS == me,
+        "task {task} gives back a lock that it does not have"
+    );
 }
 
 fn number<M: Memory, L: Lock<M>, W: Way, const CPUS: usize, const TASKS: usize>(
