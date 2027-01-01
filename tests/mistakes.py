@@ -131,7 +131,7 @@ MISTAKES = [
     ("sleeping", "after one: who was woken is not noted", "self.waiters.comes_first(here, task);", ""),
     ("sleeping", "after one: the others in the list are forgotten",
      "self.waiters.comes_first(here, task);\n                        SOMEBODY_WAITS", "self.waiters.comes_first(here, task);\n                        0"),
-    ("sleeping", "after one: who got it still comes first the next time", "self.waiters.forget(here);", ""),
+    ("sleeping", "after one: who got it still comes first the next time", "// woken.\n            self.waiters.forget(here);", "// woken."),
     ("sleeping", "free: the note is lost when it is given back", "self.holder.fetch_add(me.wrapping_neg(), Release)", "self.holder.swap(0, Release)"),
     ("sleeping", "free: the note goes with the first one", "if first.is_none() && self", "if self"),
     ("sleeping", "free: the note is never taken away", "if first.is_none() && self", "if false && self",
@@ -267,6 +267,14 @@ MISTAKES = [
     ("scheduler", "place: looks first who leaves the task",
      "        if let Some(cpu) = self.cpus.iter().position(runs) {\n            return Place::Runs(cpu);\n        }\n        if let Some(cpu) = self.cpus.iter().position(leaves) {\n            return Place::Leaves(cpu);\n        }",
      "        if let Some(cpu) = self.cpus.iter().position(leaves) {\n            return Place::Leaves(cpu);\n        }\n        if let Some(cpu) = self.cpus.iter().position(runs) {\n            return Place::Runs(cpu);\n        }"),
+    # At the end, so that the others keep their numbers.
+    ("sleeping", "take_if_free: whoever takes it takes the note away", "old | number(here), Acquire", "number(here), Acquire"),
+    ("sleeping", "take_if_free: only if nobody waits", "old & !SOMEBODY_WAITS == 0\n            && self", "old == 0\n            && self"),
+    ("sleeping", "take_if_free: writes although somebody was quicker",
+     ".compare_exchange(old, old | number(here), Acquire, Relaxed)\n                .is_ok()",
+     ".swap(old | number(here), Acquire)\n                == old"),
+    ("sleeping", "take_if_free: who was woken still comes first the next time",
+     "// It can be one that was woken. Now it does not ask again.\n            self.waiters.forget(here);", ""),
 ]
 
 

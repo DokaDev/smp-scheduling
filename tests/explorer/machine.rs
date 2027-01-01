@@ -64,6 +64,8 @@ pub enum Step {
     GiveBack(After),
     /// Asks for the lock once. If somebody has it, it sleeps until it is woken, and does not ask again.
     TakeOnce(After),
+    /// Keeps the CPU until it has the lock, and takes it before those who wait.
+    LoopUntilFree(After),
     /// Notes in the list that it waits, and does not look.
     Note,
     /// Has the lock and looks whether something was given. If not, it notes that it waits, gives the lock
@@ -215,6 +217,31 @@ impl<W: Way, const CPUS: usize, const TASKS: usize> Machine<W, CPUS, TASKS> {
         machine
     }
 
+    /// Begins later too: all tasks but the last one have done or tried their first step, which is to take
+    /// this lock. So the first one has it and is ready, the others sleep for it, and CPU 0 is on the stack of
+    /// the last one.
+    pub fn waited_for(steps: [Steps; TASKS], after: After) -> Self {
+        let machine = Self {
+            begins: Some(TASKS - 1),
+            ..Self::new(steps)
+        };
+        // SAFETY: as above.
+        let here = unsafe { machine.scheduler.here(0) };
+        let mut why = Why::Idle;
+        for (task, steps) in steps.iter().enumerate() {
+            assert_eq!(here.next(why, 0), Next::Run(task));
+            assert!(here.left().is_empty());
+            if task < TASKS - 1 {
+                assert_eq!(steps[0], Step::Take(after));
+                assert_eq!(machine.take(&here, after), task == 0);
+                // SAFETY: as above.
+                unsafe { machine.registers[task].write(usize::from(task == 0)) };
+            }
+            why = if task == 0 { Why::GivesUp } else { Why::Sleeps };
+        }
+        machine
+    }
+
     /// Time stands still. Otherwise a CPU that has set a timer goes on without a message, and one that is
     /// missing is not noticed. Turns have a length here, so nobody compares its queue with others either.
     pub fn still(self) -> Self {
@@ -357,6 +384,11 @@ impl<W: Way, const CPUS: usize, const TASKS: usize> Machine<W, CPUS, TASKS> {
                     return Then::Leaves(Why::Sleeps);
                 }
             }
+            Step::LoopUntilFree(after) => {
+                while !self.take_if_free(here, after) {
+                    Explored::pause();
+                }
+            }
             Step::Note => self.waiters.enter(here),
             Step::NoteUnlessGiven(after) => {
                 // SAFETY: that the lock orders it is what is tried.
@@ -406,6 +438,14 @@ impl<W: Way, const CPUS: usize, const TASKS: usize> Machine<W, CPUS, TASKS> {
             After::Free => self.free.take(here),
             After::HandedOver => self.handed.take(here),
             After::HandedOverAfterOne => self.after_one.take(here),
+        }
+    }
+
+    fn take_if_free(&self, here: &Here<'_, Explored, L, W, CPUS, TASKS>, after: After) -> bool {
+        match after {
+            After::Free => self.free.take_if_free(here),
+            After::HandedOver => self.handed.take_if_free(here),
+            After::HandedOverAfterOne => self.after_one.take_if_free(here),
         }
     }
 

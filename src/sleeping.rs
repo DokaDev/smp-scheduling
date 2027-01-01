@@ -22,10 +22,14 @@ const SOMEBODY_WAITS: usize = 1;
 pub mod handed {
     /// Who was woken and did not get it waits again behind all others.
     pub const NEVER: u8 = 0;
+    /// It is never free while somebody waits.
     pub const ALWAYS: u8 = 1;
     /// To one that was woken once and did not get it. That one waits again before all others. So nobody
     /// is woken more than twice for it. If several were woken in vain they get it in the opposite order:
-    /// all tasks but two can come before one of them, each once.
+    /// from when one of them waits again, all tasks but two can come before it, each once.
+    ///
+    /// That holds with `take_if_free` too: as long as one of them waits again it is never free. Before
+    /// that, from when one is woken until it asks again, others can take it any number of times.
     pub const AFTER_ONE: u8 = 2;
 }
 
@@ -67,6 +71,29 @@ impl<M: Memory, L: Lock<M>, const CPUS: usize, const HANDED: u8> SleepingLock<M,
         if gets && HANDED == handed::AFTER_ONE {
             // Nobody waited any more when it was given back the last time, so it can be one that was
             // woken.
+            self.waiters.forget(here);
+        }
+        gets
+    }
+
+    /// Without waiting, and also if others wait for it. Only for a task that is in no list. `false` if
+    /// somebody has it, and sometimes if it was given back just now. The note that others wait stays, so
+    /// whoever gives it back wakes the first of them.
+    ///
+    /// A task that asks only like this, in a loop, is promised nothing. What is handed over goes past it:
+    /// with `handed::ALWAYS` it gets the lock only when nobody waits.
+    pub fn take_if_free<W: Way, const TASKS: usize>(
+        &self,
+        here: &Here<'_, M, L, W, CPUS, TASKS>,
+    ) -> bool {
+        let old = self.holder.load(Relaxed);
+        let gets = old & !SOMEBODY_WAITS == 0
+            && self
+                .holder
+                .compare_exchange(old, old | number(here), Acquire, Relaxed)
+                .is_ok();
+        if gets && HANDED == handed::AFTER_ONE {
+            // It can be one that was woken. Now it does not ask again.
             self.waiters.forget(here);
         }
         gets

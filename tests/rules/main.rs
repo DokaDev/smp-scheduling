@@ -67,6 +67,10 @@ struct Compared<W: Way, const CPUS: usize, const TASKS: usize> {
     moves: usize,
     /// For each CPU how often the others had halted when it asked what is next.
     halts: [[usize; CPUS]; CPUS],
+    /// For the lock that is handed over after one wakeup in vain: how often a task was woken for it, and
+    /// who has got it since the task waits again.
+    woken: [usize; TASKS],
+    before: [Vec<usize>; TASKS],
 }
 
 impl<W: Way, const CPUS: usize, const TASKS: usize> Compared<W, CPUS, TASKS> {
@@ -95,6 +99,8 @@ impl<W: Way, const CPUS: usize, const TASKS: usize> Compared<W, CPUS, TASKS> {
             prints,
             moves: 0,
             halts: [[0; CPUS]; CPUS],
+            woken: [0; TASKS],
+            before: [const { Vec::new() }; TASKS],
         }
     }
 
@@ -149,6 +155,7 @@ impl<W: Way, const CPUS: usize, const TASKS: usize> Compared<W, CPUS, TASKS> {
         let library: *const Scheduler<Real, L, W, CPUS, TASKS> = &*self.library;
         // SAFETY: as above, it lives as long as `self`.
         let here = unsafe { (*library).here(cpu) };
+        let holder = self.after_one_by_rules.holder;
         if self.rules.cpus[cpu].switched {
             self.leave(&here, cpu);
         } else {
@@ -164,6 +171,28 @@ impl<W: Way, const CPUS: usize, const TASKS: usize> Compared<W, CPUS, TASKS> {
         }
         if let Err(text) = self.rules.nobody_is_forgotten() {
             panic!("{text}");
+        }
+        if self.after_one_by_rules.holder != holder {
+            self.after_one_goes_on();
+        }
+    }
+
+    /// What `handed::AFTER_ONE` promises. Somebody else has the lock now, or nobody.
+    fn after_one_goes_on(&mut self) {
+        let Thing { holder, again, .. } = &self.after_one_by_rules;
+        for (task, before) in self.before.iter_mut().enumerate() {
+            if !again.contains(&task) {
+                before.clear();
+                continue;
+            }
+            let holder = holder.expect("as long as one waits again it is not free");
+            assert!(!before.contains(&holder), "{holder} twice before {task}");
+            before.push(holder);
+            assert!(before.len() <= TASKS - 2, "{before:?} before {task}");
+        }
+        if let Some(holder) = *holder {
+            assert!(self.woken[holder] <= 2, "{holder} is woken too often");
+            self.woken[holder] = 0;
         }
     }
 
@@ -195,6 +224,13 @@ impl<W: Way, const CPUS: usize, const TASKS: usize> Compared<W, CPUS, TASKS> {
                 (least..=ready).contains(&count),
                 "left: {ready} ready, calls {count}, at least {least}"
             );
+            // If its task has ended, one that waited for that can have gone to a CPU that has halted.
+            for chosen in mem::take(&mut self.rules.chosen) {
+                assert!(
+                    calls.into_iter().any(|called| called == chosen),
+                    "left: CPU {chosen} has got a task and is not called"
+                );
+            }
             for other in calls {
                 let of = &mut self.rules.cpus[other];
                 of.called |= of.state == State::Halted;
@@ -261,6 +297,37 @@ impl<W: Way, const CPUS: usize, const TASKS: usize> Compared<W, CPUS, TASKS> {
         }
     }
 
+    /// Whether the task gets a lock without waiting. Also if others wait, but it is in no list itself.
+    fn takes_if_free(
+        &mut self,
+        here: &Here<'_, Real, L, W, CPUS, TASKS>,
+        cpu: usize,
+        task: usize,
+        wants: Wants,
+    ) -> bool {
+        let thing = match wants {
+            Wants::Free => &mut self.free_by_rules,
+            Wants::Handed => &mut self.handed_by_rules,
+            Wants::HandedAfterOne => &mut self.after_one_by_rules,
+            _ => return false,
+        };
+        if thing.waits.contains(&task) || self.random.one_in(2) {
+            return false;
+        }
+        let gets = thing.holder.is_none();
+        if gets {
+            thing.holder = Some(task);
+            thing.woken.retain(|other| *other != task);
+        }
+        let library = match wants {
+            Wants::Free => self.free.take_if_free(here),
+            Wants::Handed => self.handed.take_if_free(here),
+            _ => self.after_one.take_if_free(here),
+        };
+        let what = format!("task {task} asks without waiting, {wants:?}");
+        self.same(cpu, &what, library, gets)
+    }
+
     fn ask(
         &mut self,
         here: &Here<'_, Real, L, W, CPUS, TASKS>,
@@ -268,6 +335,10 @@ impl<W: Way, const CPUS: usize, const TASKS: usize> Compared<W, CPUS, TASKS> {
         task: usize,
         wants: Wants,
     ) {
+        if self.takes_if_free(here, cpu, task, wants) {
+            self.wants[task] = None;
+            return;
+        }
         let (library, rules) = match wants {
             Wants::Free => {
                 let thing = &mut self.free_by_rules;
@@ -427,6 +498,9 @@ impl<W: Way, const CPUS: usize, const TASKS: usize> Compared<W, CPUS, TASKS> {
             thing.holder = again;
             thing.again.retain(|other| Some(*other) != again);
             thing.woken.extend(first.filter(|_| again.is_none()));
+            if let Some(first) = first {
+                self.woken[first] += 1;
+            }
             let ready = first.map_or(0, |first| self.rules.wake(cpu, first));
             let calls = self.after_one.give_back(here);
             self.call(cpu, "gives back, handed over after one", calls, ready);

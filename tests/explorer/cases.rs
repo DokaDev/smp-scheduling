@@ -12,10 +12,10 @@ use crate::machine::After::{Free, HandedOver, HandedOverAfterOne};
 use crate::machine::How::{AtOnce, Counted, LookThenNote, NoteThenLook};
 use crate::machine::Step::{
     Add, Claim, Get, Give, GiveBack, GiveNumberBack, GiveOne, GiveUp, LeaveList, LoopThenTake,
-    LoopUntil, Note, NoteUnlessGiven, Set, SetAndWakeAll, Sleep, SleepUntil, StartAfterTheEnd,
-    StartAgain, Take, TakeOnce, TakeOne, Wait, WaitForTheEnd, Wake, WakeFirst,
+    LoopUntil, LoopUntilFree, Note, NoteUnlessGiven, Set, SetAndWakeAll, Sleep, SleepUntil,
+    StartAfterTheEnd, StartAgain, Take, TakeOnce, TakeOne, Wait, WaitForTheEnd, Wake, WakeFirst,
 };
-use crate::machine::{Machine, Steps};
+use crate::machine::{After, Machine, Steps};
 
 pub struct Named {
     pub name: &'static str,
@@ -137,6 +137,17 @@ fn begun<W: Way, const CPUS: usize, const TASKS: usize>(
 ) -> Named {
     named(name, move || {
         Box::new(Machine::<W, CPUS, TASKS>::begun(steps, halted))
+    })
+}
+
+/// The first task has this lock, the others sleep for it, and CPU 0 runs the last one.
+fn waited_for<const TASKS: usize>(
+    name: &'static str,
+    steps: [Steps; TASKS],
+    after: After,
+) -> Named {
+    named(name, move || {
+        Box::new(Machine::<OneQueue, 2, TASKS>::waited_for(steps, after))
     })
 }
 
@@ -338,8 +349,9 @@ fn shared_with_fences<W: Way>() -> Vec<Named> {
 /// states and do not end within 2 GiB, or have more plain words than the search can hold.
 ///
 /// All orders on x86 only: a CPU that has halted looks at the queues of the others whenever its timer comes.
-/// By the rules of the language it can find the old lengths each time, for ever. By chance that comes to an
-/// end, but not with `EveningOutToHalted`.
+/// By the rules of the language it can find the old lengths each time, for ever. The search holds only so
+/// many fences and writes, and every halt adds some. By chance that is enough, but not with
+/// `EveningOutToHalted`.
 fn evening_out<W: Way>(three: &[&str]) -> Vec<Named> {
     let fits = |case: &Named| case.name.starts_with("2 CPUs") || three.contains(&case.name);
     let still = named("2 CPUs, no CPU to spare, time stands still", || {
@@ -467,6 +479,30 @@ fn sleeping() -> Vec<Named> {
         GiveBack(HandedOverAfterOne),
     ];
     const LOOPS: Steps = &[LoopThenTake, Add, GiveBack(Free)];
+    const FREE_AHEAD: Steps = &[
+        LoopUntilFree(Free),
+        Add,
+        GiveBack(Free),
+        LoopUntilFree(Free),
+        Add,
+        GiveBack(Free),
+    ];
+    const HANDED_AHEAD: Steps = &[
+        LoopUntilFree(HandedOver),
+        Add,
+        GiveBack(HandedOver),
+        LoopUntilFree(HandedOver),
+        Add,
+        GiveBack(HandedOver),
+    ];
+    const AFTER_ONE_AHEAD: Steps = &[
+        LoopUntilFree(HandedOverAfterOne),
+        Add,
+        GiveBack(HandedOverAfterOne),
+        LoopUntilFree(HandedOverAfterOne),
+        Add,
+        GiveBack(HandedOverAfterOne),
+    ];
     let watched = |name, steps, ends| {
         named(name, move || {
             Box::new(Machine::<OneQueue, 2, 2>::watched(steps, ends))
@@ -526,6 +562,47 @@ fn sleeping() -> Vec<Named> {
                 ],
             ],
         ),
+        // One has it, one sleeps for it, and one that does not wait takes it twice as soon as it is free.
+        waited_for(
+            "free, one goes before who waits",
+            [FREE, FREE, FREE_AHEAD],
+            Free,
+        ),
+        waited_for(
+            "handed over, one asks without waiting",
+            [HANDED, HANDED, HANDED_AHEAD],
+            HandedOver,
+        ),
+        waited_for(
+            "handed over after one, one goes before who waits",
+            [AFTER_ONE, AFTER_ONE, AFTER_ONE_AHEAD],
+            HandedOverAfterOne,
+        ),
+        // With one that sleeps the note would not be needed here: it was woken, and makes it again itself.
+        waited_for(
+            "handed over after one, two wait, one goes before them",
+            [
+                AFTER_ONE,
+                AFTER_ONE,
+                AFTER_ONE,
+                &[
+                    LoopUntilFree(HandedOverAfterOne),
+                    Add,
+                    GiveBack(HandedOverAfterOne),
+                ],
+            ],
+            HandedOverAfterOne,
+        ),
+        waited_for(
+            "handed over after one, two wait, one goes before them twice",
+            [AFTER_ONE, AFTER_ONE, AFTER_ONE, AFTER_ONE_AHEAD],
+            HandedOverAfterOne,
+        ),
+        waited_for(
+            "free, two wait, one goes before them twice",
+            [FREE, FREE, FREE, FREE_AHEAD],
+            Free,
+        ),
         tasks::<ShowsRunning, 2, 2>("loops, 2 tasks", [LOOPS; 2]),
         tasks::<ShowsRunning, 2, 2>(
             "loops, gives up with it",
@@ -574,7 +651,7 @@ fn sleeping() -> Vec<Named> {
 }
 
 /// Each with more than 300,000 states.
-const LARGE: [(&str, &str); 33] = [
+const LARGE: [(&str, &str); 35] = [
     ("one-queue", "3 CPUs, each keeps its CPU"),
     ("passed-over", "3 CPUs, each keeps its CPU"),
     ("waited-for", "3 CPUs, each keeps its CPU"),
@@ -608,6 +685,11 @@ const LARGE: [(&str, &str); 33] = [
     ("sleeping", "handed over, 3 tasks"),
     ("sleeping", "handed over after one, 3 tasks"),
     ("sleeping", "handed over after one, two woken in vain"),
+    ("sleeping", "free, two wait, one goes before them twice"),
+    (
+        "sleeping",
+        "handed over after one, two wait, one goes before them twice",
+    ),
 ];
 
 pub fn parts() -> Vec<Part> {
