@@ -1,7 +1,7 @@
 <!-- SPDX-License-Identifier: GPL-2.0-or-later -->
 # Wakeups: messages between CPUs, halting, and how a wakeup is lost
 
-Read in manuals, source and one paper, retrieved 2026-12-26 to 2026-12-31. Nothing here was tried or measured on a machine. What already stands in the notes on [memory order](https://github.com/DokaDev/smp-locks/blob/main/docs/memory-order.md) and on the [rules of one CPU](https://github.com/DokaDev/context-switching/blob/main/docs/cpu-rules.md) is linked and not repeated.
+Read in manuals, source and one paper, retrieved 2026-12-26 to 2027-01-01. Nothing here was tried or measured on a machine. What already stands in the notes on [memory order](https://github.com/DokaDev/smp-locks/blob/main/docs/memory-order.md) and on the [rules of one CPU](https://github.com/DokaDev/context-switching/blob/main/docs/cpu-rules.md) is linked and not repeated.
 
 | Short | Source |
 |---|---|
@@ -9,6 +9,7 @@ Read in manuals, source and one paper, retrieved 2026-12-26 to 2026-12-31. Nothi
 | Intel 3A | [the same, volume 3A](https://cdrdv2.intel.com/v1/dl/getContent/671190), 253668, revision 093, September 2026 |
 | KVM, Linux | [Linux](https://github.com/torvalds/linux/tree/a79543c10b2022bbe6bc557a4c2f945f3b959e9e), commit of 2026-12-24 |
 | other kernels | the commits named in [existing-kernels.md](existing-kernels.md) |
+| QEMU | [QEMU 10.0.13](https://gitlab.com/qemu-project/qemu/-/tree/v10.0.13), only the one file that is linked |
 | DVH | [Lim, Nieh: Optimizing Nested Virtualization Performance Using Direct Virtual Hardware](https://www.cs.columbia.edu/~nieh/pubs/asplos2020_dvh.pdf), ASPLOS 2020 |
 
 `§` is a section number, a name in capitals after Intel 2 is the page of that instruction. "Conclusion:" marks what is not a statement of a source.
@@ -150,6 +151,30 @@ A task that goes to sleep is visible to others before it has left its CPU: in th
 - **Cancelling.** If the task is woken while it has noted that it sleeps and not yet left the CPU, several kernels only set its state back, and it goes on without a switch: Linux [core.c L3979-L4003](https://github.com/torvalds/linux/blob/a79543c10b2022bbe6bc557a4c2f945f3b959e9e/kernel/sched/core.c#L3979-L4003), OpenBSD [sched_bsd.c L487-L489](https://github.com/openbsd/src/blob/c6238d555598004b4dd9a7b5bae513f71b0019ae/sys/kern/sched_bsd.c#L487-L489) and [L346-L360](https://github.com/openbsd/src/blob/c6238d555598004b4dd9a7b5bae513f71b0019ae/sys/kern/kern_synch.c#L346-L360), NetBSD [kern_synch.c L933-L942](https://github.com/NetBSD/src/blob/ae3977aefbbf62170a34f30e686fd2e55e8def32/sys/kern/kern_synch.c#L933-L942), FreeBSD [subr_sleepqueue.c L558-L566](https://github.com/freebsd/freebsd-src/blob/fb182ea22705860dd1e33f7b58bb8432f316754d/sys/kern/subr_sleepqueue.c#L558-L566).
 - **The end of a task** is the same question: its stack is in use until the last switch is over. Given back by the next task on that CPU: Linux [core.c L5528-L5544](https://github.com/torvalds/linux/blob/a79543c10b2022bbe6bc557a4c2f945f3b959e9e/kernel/sched/core.c#L5528-L5544). By the task without work of that CPU: OpenBSD [kern_sched.c L185-L188](https://github.com/openbsd/src/blob/c6238d555598004b4dd9a7b5bae513f71b0019ae/sys/kern/kern_sched.c#L185-L188). By another task after the mark is clear: ToaruOS [process.c L1006-L1010](https://github.com/klange/toaruos/blob/60b54503807a38ae1f0692d44cf8b569301febbc/kernel/sys/process.c#L1006-L1010).
 
+## Changing a gate while other CPUs run
+
+A gate is the entry of the interrupt table for one number, 16 bytes in 64-bit mode. The address of the handler is in three pieces: bytes 0-1, 6-7 and 8-11 (Intel 3A §7.14.1).
+
+- **No promise found that a CPU reads the 16 bytes at once**, and no rule for changing a gate in use. Read for it: Intel 3A §7.10 to §7.14 and §11.1, where §11.1.3 is about changed code only, and Intel 2 LIDT.
+- Promised as one access is at most an aligned 8-byte word, or 8 bytes that lie within one line of the cache. 16 bytes only for some vector moves that are named. What lies across two lines is not promised on the CPUs listed there: Intel 3A §11.1.1. Conclusion: a gate that is written as two words is mixed in between, however it is read.
+- For segment descriptors there is a rule: mark it as not present with a locked instruction, change the fields, mark it as present with a locked instruction (Intel 3A §11.1.2.1). Gates are not named there. Conclusion: for a gate this is no way while the interrupt can come, a gate that is not present ends in an exception (§7.15, number 11).
+- The table "should be aligned on an 8-byte boundary", for speed (Intel 3A §7.10). Conclusion: a table that is aligned only to 8 can have gates across two lines. Aligned to 16 it has none, and still nothing promises one read.
+- QEMU 10.0.13 without KVM reads a gate in three accesses of 4 bytes, at 0, 4 and 8: [seg_helper.c L953-L956](https://gitlab.com/qemu-project/qemu/-/blob/v10.0.13/target/i386/tcg/seg_helper.c#L953-956). Conclusion: a write by another CPU between two of them gives an address that is part old and part new.
+- `LIDT` may be used "to change from one IDT to another" (Intel 3A §7.10). Conclusion: that is the way without a mixed gate, a second table that is complete before, and each CPU loads it for itself. None of the kernels below was found to change a handler like that.
+
+| Kernel | What changes when a handler changes |
+|---|---|
+| Linux | not the gates. All are written at the start, then the table is read-only: [idt.c L294-L325](https://github.com/torvalds/linux/blob/a79543c10b2022bbe6bc557a4c2f945f3b959e9e/arch/x86/kernel/idt.c#L294-L325); later attempts are refused: [L353-L363](https://github.com/torvalds/linux/blob/a79543c10b2022bbe6bc557a4c2f945f3b959e9e/arch/x86/kernel/idt.c#L353-L363). Behind them is a list for each CPU from the number to the device ([irq.c L228-L284](https://github.com/torvalds/linux/blob/a79543c10b2022bbe6bc557a4c2f945f3b959e9e/arch/x86/kernel/irq.c#L228-L284)), and for the timer a pointer ([apic.c L1034-L1063](https://github.com/torvalds/linux/blob/a79543c10b2022bbe6bc557a4c2f945f3b959e9e/arch/x86/kernel/apic/apic.c#L1034-L1063)). Where a pointer is taken back, it waits until no CPU can still be in the old handler: [irq.c L318-L330](https://github.com/torvalds/linux/blob/a79543c10b2022bbe6bc557a4c2f945f3b959e9e/arch/x86/kernel/irq.c#L318-L330) |
+| FreeBSD | for the timer a pointer behind a gate that stays: [local_apic.c L598-L599](https://github.com/freebsd/freebsd-src/blob/fb182ea22705860dd1e33f7b58bb8432f316754d/sys/x86/x86/local_apic.c#L598-L599), [L1485-L1490](https://github.com/freebsd/freebsd-src/blob/fb182ea22705860dd1e33f7b58bb8432f316754d/sys/x86/x86/local_apic.c#L1485-L1490). Gates of devices are written at run time, field by field ([machdep.c L515-L532](https://github.com/freebsd/freebsd-src/blob/fb182ea22705860dd1e33f7b58bb8432f316754d/sys/amd64/amd64/machdep.c#L515-L532)), but what is written depends only on the number, and it is never taken back, because "other cpus may have a valid vector": [local_apic.c L1825-L1865](https://github.com/freebsd/freebsd-src/blob/fb182ea22705860dd1e33f7b58bb8432f316754d/sys/x86/x86/local_apic.c#L1825-L1865). For a new kind of message a number that is free gets its gate before the first message is sent: [L2390-L2425](https://github.com/freebsd/freebsd-src/blob/fb182ea22705860dd1e33f7b58bb8432f316754d/sys/x86/x86/local_apic.c#L2390-L2425) |
+| NetBSD | the gate, at run time. In the usual configuration ([GENERIC L79](https://github.com/NetBSD/src/blob/ae3977aefbbf62170a34f30e686fd2e55e8def32/sys/arch/amd64/conf/GENERIC#L79)) each CPU has its own table ([idt.c L236-L254](https://github.com/NetBSD/src/blob/ae3977aefbbf62170a34f30e686fd2e55e8def32/sys/arch/x86/x86/idt.c#L236-L254)), and the CPU that owns it writes, with interrupts off: [intr.c L784-L829](https://github.com/NetBSD/src/blob/ae3977aefbbf62170a34f30e686fd2e55e8def32/sys/arch/x86/x86/intr.c#L784-L829). To move an interrupt to another CPU the source is switched off first, then the gate is written, then the source is switched on: [L2008-L2060](https://github.com/NetBSD/src/blob/ae3977aefbbf62170a34f30e686fd2e55e8def32/sys/arch/x86/x86/intr.c#L2008-L2060) |
+| SerenityOS | not the gates, the table is read-only after the start: [Interrupts.cpp L31-L32](https://github.com/SerenityOS/serenity/blob/3570ce800d450e2461ade17ffc8375848d7a768d/Kernel/Arch/x86_64/Interrupts.cpp#L31-L32). Behind them are lists under a lock: [InterruptManagement.cpp L90-L99](https://github.com/SerenityOS/serenity/blob/3570ce800d450e2461ade17ffc8375848d7a768d/Kernel/Arch/x86_64/InterruptManagement.cpp#L90-L99), [L286-L299](https://github.com/SerenityOS/serenity/blob/3570ce800d450e2461ade17ffc8375848d7a768d/Kernel/Arch/x86_64/InterruptManagement.cpp#L286-L299) |
+| ToaruOS | not the gates: [idt.c L61-L124](https://github.com/klange/toaruos/blob/60b54503807a38ae1f0692d44cf8b569301febbc/kernel/arch/x86_64/idt.c#L61-L124). Behind them up to four pointers for each of the 16 numbers of devices: [L176-L184](https://github.com/klange/toaruos/blob/60b54503807a38ae1f0692d44cf8b569301febbc/kernel/arch/x86_64/idt.c#L176-L184), [L441-L450](https://github.com/klange/toaruos/blob/60b54503807a38ae1f0692d44cf8b569301febbc/kernel/arch/x86_64/idt.c#L441-L450) |
+
+Two other structures that the CPU reads by itself:
+
+- **The stacks in the TSS.** Found is only that the CPU loads them from there when an interrupt comes (Intel 3A §7.14.4, §7.14.5), nothing about changing them. The first one begins at byte 4 (figure 10-11). Conclusion: in a TSS that is aligned to 8 none of them is. If each CPU has its own TSS and only that CPU writes it, no other CPU can read half a value, and what is left is an interrupt on the same CPU between two writes.
+- **Entries of page tables.** Here the manual does say what to do: every CPU that uses them has to drop what it has kept of the old entry, and until then the addresses are not used or the software is prepared for both (Intel 3A §5.10.5). From not present to present nothing has to be dropped (§5.10.4.3). Conclusion: an entry is 8 bytes and aligned, so it can be written in one access (§11.1.1).
+
 ## In a virtual machine
 
 What KVM does for an AMD CPU, by its source. What leaves the machine at all: [rules of one CPU, "In a virtual machine"](https://github.com/DokaDev/context-switching/blob/main/docs/cpu-rules.md#in-a-virtual-machine-kvm-on-amd).
@@ -198,6 +223,7 @@ How much more a machine inside a machine pays, in cycles, measured by others on 
 
 ## Not answered by what was read
 
+- Whether a real CPU ever reads a gate in parts. Intel promises nothing, AMD's text was not read, and only QEMU's source shows it.
 - How long a message takes, and how long a CPU needs to leave `HLT`. No number of a manufacturer found.
 - AMD's own words on all of this, above all whether the write to the command register of the x2APIC waits for earlier writes. Linux acts as if it did.
 - Whether an interrupt that is being handled on a CPU of a guest delays a second one with the same number in KVM exactly as on a real CPU. Only the place where the bit is set was read.
