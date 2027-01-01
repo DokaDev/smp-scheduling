@@ -79,7 +79,7 @@ pub struct Cpu {
     pub received: AtomicU64,
     /// Of its interrupt controller, when it stopped for a report: see `apic::note_state`.
     pub controller: [AtomicU64; 3],
-    /// How long it has slept when it had set its timer to 1 ms.
+    /// How long it has slept when it had set its timer to 1 ms, the shortest of three times.
     pub slept: AtomicU64,
     /// Its place in the run it is called for, plus 1. 0 if it is not called.
     pub called: AtomicUsize,
@@ -90,6 +90,7 @@ pub struct Cpu {
     pub stopped: AtomicBool,
     /// Where it was cut off to be stopped.
     pub stopped_at: AtomicU64,
+    pub stopped_on: AtomicU64,
     /// Its exception was the one that the run is made for.
     pub expected: AtomicBool,
     pub text: UnsafeCell<Text>,
@@ -141,6 +142,7 @@ impl Cpu {
             tasks: tasks::Own::new(),
             stopped: AtomicBool::new(false),
             stopped_at: AtomicU64::new(0),
+            stopped_on: AtomicU64::new(0),
             expected: AtomicBool::new(false),
             text: UnsafeCell::new(Text {
                 bytes: [0; 2048],
@@ -311,6 +313,12 @@ pub fn now_in_order() -> u64 {
     let now = now();
     fence();
     now
+}
+
+/// The same, and the number of the CPU whose clock that is.
+pub fn now_and_here() -> (u64, usize) {
+    let _off = InterruptsOff::new();
+    (now_in_order(), this().number())
 }
 
 /// Whether QEMU runs without KVM, so that the CPU is a program.

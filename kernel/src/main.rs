@@ -57,6 +57,10 @@ extern "C" fn main(info: *const BootInfo) -> ! {
     );
     memory::start(info);
     stacks::take_out_guards();
+    if cfg!(feature = "no-x2apic") {
+        let limit = Limit::NoX2apic as u64;
+        report::expect(report::LIMIT, limit..limit + 1, 1);
+    }
     apic::start();
     wake::try_timer();
     let woken = wake::all(info);

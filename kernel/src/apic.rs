@@ -76,7 +76,9 @@ interrupt_entry!(call_entry, call);
 
 /// Of the first CPU, before the others start. Interrupts stay off.
 pub fn start() {
-    assert!(__cpuid(1).ecx & 1 << 21 != 0, "the CPU has no x2APIC mode");
+    if __cpuid(1).ecx & 1 << 21 == 0 {
+        report::limit(Limit::NoX2apic, format_args!("the CPU has no x2APIC mode"));
+    }
     if cpu::is_emulated() {
         MOST_SENT.store(u64::MAX, Relaxed);
     }
@@ -290,6 +292,11 @@ extern "C" fn call(_: u64) {
 /// be taken, which are in service (bit 0 and bit 1), and what is left of the count of the timer. 0 is a timer
 /// that does not run.
 pub fn note_state() {
+    // SAFETY: every x86_64 CPU has the register.
+    if unsafe { read(APIC_BASE) } & X2APIC == 0 {
+        // The registers below are not there yet, and reading one is an exception.
+        return;
+    }
     let both = |first: u32| {
         let of = |vector: u64| {
             // SAFETY: reading it changes nothing.
@@ -314,6 +321,8 @@ fn end_of_interrupt() {
 
 /// A write to such a register does not wait for the writes to memory before it, and who gets the
 /// message looks at that memory.
+/// Without the fences all tries pass: that what was written before is seen first is not guaranteed for this
+/// register, but here each such write leaves the virtual machine. So this is a matter of reading.
 fn send(command: u64) {
     // SAFETY: only waits. The callers send INIT, a start, an NMI or a vector that has a gate.
     unsafe {

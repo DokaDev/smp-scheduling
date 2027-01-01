@@ -5,6 +5,9 @@
 //! `REPORTER` stops all others with an NMI, and is the only one that uses the serial port from then on:
 //! it prints its own report, those of the others that had one at the same time, and for each of the
 //! rest where it was stopped and what it was waiting for.
+//!
+//! If all CPUs hang with interrupts off nobody is left who could report that. Only tools/boot.sh sees it, by
+//! its limit.
 
 use core::fmt::{self, Write};
 use core::panic::PanicInfo;
@@ -15,6 +18,7 @@ use core::sync::atomic::{
 
 use crate::cpu::{self, CPUS, Text};
 use crate::exceptions::is_before_count;
+use crate::stacks::Around;
 use crate::{apic, machine, run, tasks, wake};
 
 const NOBODY: usize = usize::MAX;
@@ -41,6 +45,10 @@ pub enum Limit {
     TooOften,
     /// Two measurements of the clocks are too far from each other.
     Rates,
+    /// The CPU does not have what the interrupt controller needs.
+    NoX2apic,
+    /// Another CPU does not leave the stack of a task that has its turn here. See `tasks::Watched`.
+    StackInUse,
 }
 
 /// From now on this exception, with an address in this range, is what the run is made for, and at least
@@ -124,7 +132,7 @@ pub fn end_counted(write: impl FnOnce(&mut Text) -> fmt::Result) -> ! {
     print_text(text);
     let mut expected = u64::from(own.expected.load(Relaxed));
     let mut reports = 1;
-    let mut not_stopped = 0;
+    let [mut not_stopped, mut failed] = [0; 2];
     for other in others {
         let number = other.number();
         if !other.stopped.load(Acquire) {
@@ -135,22 +143,29 @@ pub fn end_counted(write: impl FnOnce(&mut Text) -> fmt::Result) -> ! {
         if other.reports.load(Relaxed) > 0 {
             // SAFETY: it has stopped, and what it has written before is seen from here on.
             print_text(unsafe { &*other.text.get() });
+            if other.reports.load(Relaxed) > 1 {
+                println!("\nREPORT_FAILED cpu={number}");
+                failed += 1;
+            }
             reports += 1;
             expected += u64::from(other.expected.load(Relaxed));
         } else {
             let (what, at) = other.waits_for();
             println!(
-                "STOPPED cpu={number} rip={:#x} in_run={} runs={} waits_for={what} at={at:#x}",
+                "STOPPED cpu={number} rip={:#x} in_run={} runs={} stack={} waits_for={what} at={at:#x}",
                 other.stopped_at.load(Relaxed),
                 other.deadline.load(Relaxed) != 0,
                 other.tasks.running(),
+                Around(other.stopped_on.load(Relaxed)),
             );
         }
     }
     tasks::print(not_stopped == 0);
     let wanted = EXPECTED[3].load(Acquire);
-    println!("REPORTS {reports} expected={expected} wanted={wanted} not_stopped={not_stopped}");
-    let good = wanted > 0 && reports >= wanted && reports == expected && not_stopped == 0;
+    println!(
+        "REPORTS {reports} expected={expected} wanted={wanted} not_stopped={not_stopped} failed={failed}"
+    );
+    let good = wanted > 0 && reports >= wanted && reports == expected && not_stopped + failed == 0;
     machine::exit(if good {
         machine::SUCCESS
     } else {
@@ -177,7 +192,7 @@ pub fn finish(value: u32) -> ! {
 }
 
 /// Another CPU has something to report. Also for one that nobody has sent.
-pub extern "C" fn nmi(rip: u64) {
+pub extern "C" fn nmi(rip: u64, rsp: u64) {
     let own = cpu::this();
     // It has a report of its own, stops by itself, and says so.
     if own.reports.load(Relaxed) > 0 || is_before_count(rip) {
@@ -194,6 +209,7 @@ pub extern "C" fn nmi(rip: u64) {
     }
     apic::note_state();
     own.stopped_at.store(rip, Relaxed);
+    own.stopped_on.store(rsp, Relaxed);
     own.stopped.store(true, Release);
     cpu::stop();
 }
@@ -202,12 +218,16 @@ pub extern "C" fn nmi(rip: u64) {
 pub fn too_long(rip: u64) -> ! {
     let own = cpu::this();
     let (what, at) = own.waits_for();
+    // The handler runs on the stack of what it has interrupted.
+    let stack = Around(&raw const what as u64);
+    let (round, looks) = run::looks();
     let expected = is_expected(TOO_LONG, run::back() as u64);
     own.expected.store(expected, Relaxed);
     end(|text| {
         writeln!(
             text,
-            "TOO_LONG cpu={} runs={} run={} there={} back={} rip={rip:#x} waits_for={what} at={at:#x}",
+            "TOO_LONG cpu={} runs={} stack={stack} run={} there={} back={} rip={rip:#x} waits_for={what} \
+             at={at:#x} round={round} looks={looks}",
             own.number(),
             own.tasks.running(),
             run::name(),

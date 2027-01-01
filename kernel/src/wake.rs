@@ -145,6 +145,10 @@ unsafe extern "C" {
     static others_entry: u8;
 }
 
+/// Of the CPUs the one that slept least for 1 ms. In 183 boots that was 1.8 ms at most, with one sleep for each
+/// CPU. With a timer that runs at the wrong rate by a factor of 3.8 it was 3.5 ms at least.
+const MOST_SLEPT_US: u64 = 2500;
+
 /// How many CPUs have set themselves up. They have the numbers from 0 on.
 pub fn there() -> usize {
     THERE.load(Acquire) as usize
@@ -172,12 +176,15 @@ extern "C" fn other(number: u32) -> ! {
 pub fn try_timer() {
     let own = cpu::this();
     own.waits(Wait::Timer, 0);
-    let begin = cpu::now();
-    own.timer_came.store(0, Relaxed);
-    apic::set_timer(begin + apic::from_us(1000));
-    cpu::sleep_until(|| own.timer_came.load(Relaxed) != 0);
-    own.slept
-        .store(own.timer_came.load(Relaxed) - begin, Relaxed);
+    let mut least = u64::MAX;
+    for _ in 0..3 {
+        let begin = cpu::now();
+        own.timer_came.store(0, Relaxed);
+        apic::set_timer(begin + apic::from_us(1000));
+        cpu::sleep_until(|| own.timer_came.load(Relaxed) != 0);
+        least = least.min(own.timer_came.load(Relaxed) - begin);
+    }
+    own.slept.store(least, Relaxed);
     own.waits(Wait::Nothing, 0);
 }
 
@@ -311,7 +318,7 @@ pub fn print(woken: &Woken) -> bool {
     let mut good = woken.arrived == woken.numbered && there() == (woken.arrived + 1).min(MOST);
     for cpu in &CPUS[..there()] {
         let same = cpu.state() == first;
-        // It cannot come too early, and how late it comes is a matter of the machine underneath.
+        // It cannot come too early.
         let slept = apic::to_us(cpu.slept.load(Relaxed));
         good &= same && slept >= 999;
         println!(
@@ -323,12 +330,17 @@ pub fn print(woken: &Woken) -> bool {
             println!("OTHER_STATE {:x?}", cpu.state());
         }
     }
+    // How late it comes is a matter of the machine underneath. But not for all of them, each time.
+    let slept = CPUS[..there()].iter().map(|cpu| cpu.slept.load(Relaxed));
+    let least = apic::to_us(slept.min().unwrap_or(u64::MAX));
+    good &= least < MOST_SLEPT_US;
     println!(
-        "CPUS {} arrived={} numbered={} last_us={}",
+        "CPUS {} arrived={} numbered={} last_us={} least_slept_us={least} {}",
         there(),
         woken.arrived + 1,
         woken.numbered + 1,
-        woken.last_us
+        woken.last_us,
+        if good { "ok" } else { "NOT_EXPECTED" },
     );
     good
 }

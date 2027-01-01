@@ -29,6 +29,7 @@ all-wait = []
 timer-too-late = []
 timer-too-often = []
 rates = []
+no-x2apic = []
 
 # There is no test harness without an operating system.
 [[bin]]

@@ -12,7 +12,7 @@ use core::sync::atomic::{
 use crate::cpu::{self, REPORTS};
 use crate::report;
 use crate::segments::{self, Table};
-use crate::stacks::Stack;
+use crate::stacks::{Around, Stack};
 
 /// Of the exceptions.
 const COUNT: usize = 32;
@@ -119,8 +119,9 @@ pub fn is_before_count(rip: u64) -> bool {
     (&raw const exception_entries as u64..&raw const exception_counted as u64).contains(&rip)
 }
 
-/// An entry for an interrupt. `handler` gets the address of the instruction that would have been next,
-/// and runs with interrupts off on the stack of what it interrupts, unless the gate names another one.
+/// An entry for an interrupt. `handler` gets the address of the instruction that would have been next and
+/// the stack pointer there, and runs with interrupts off on the stack of what it interrupts, unless the
+/// gate names another one.
 macro_rules! interrupt_entry {
     ($entry:ident, $handler:path) => {
         #[unsafe(naked)]
@@ -137,6 +138,7 @@ macro_rules! interrupt_entry {
                 "push r10",
                 "push r11",
                 "mov rdi, [rsp + 72]",
+                "mov rsi, [rsp + 96]",
                 "cld",
                 "call {}",
                 "pop r11",
@@ -254,7 +256,8 @@ extern "C" fn exception(frame: &Frame, cr2: u64) -> ! {
     report::end_counted(|text| {
         writeln!(
             text,
-            "EXCEPTION cpu={} runs={} vector={} name={} error={:#x} cr2={cr2:#x} rip={:#x} rsp={:#x}",
+            "EXCEPTION cpu={} runs={} vector={} name={} error={:#x} cr2={cr2:#x} rip={:#x} rsp={:#x} \
+             stack={}",
             own.number(),
             own.tasks.running(),
             frame.vector,
@@ -262,6 +265,7 @@ extern "C" fn exception(frame: &Frame, cr2: u64) -> ! {
             frame.error_code,
             frame.rip,
             frame.rsp,
+            Around(frame.rsp),
         )?;
         write!(
             text,

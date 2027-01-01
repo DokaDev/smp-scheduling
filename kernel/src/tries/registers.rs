@@ -67,6 +67,9 @@ pub fn over_loop(task: usize, round: u64, loops: u64) -> u64 {
 }
 
 pub fn giving_up<W: Sharing>(tries: &mut Tries, cpus: usize, tasks: usize) {
+    if !tries.may_run::<W>() {
+        return;
+    }
     const ROUNDS: u64 = 1000;
 
     let least = least(cpus, tasks, ROUNDS);
@@ -114,6 +117,9 @@ pub fn giving_up<W: Sharing>(tries: &mut Tries, cpus: usize, tasks: usize) {
 }
 
 pub fn cut_off<W: Sharing>(tries: &mut Tries, cpus: usize, tasks: usize) {
+    if !tries.may_run::<W>() {
+        return;
+    }
     const TURN_US: u64 = 50;
     /// A timer that is always late would change nothing else here. The machine underneath can make one turn
     /// longer, but not all of them. The shortest had 78 us at most, in 142 tries.

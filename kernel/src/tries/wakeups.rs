@@ -9,12 +9,12 @@ use core::sync::atomic::{
 use smp_locks::memory::Real;
 use smp_scheduling::Calls;
 use smp_scheduling::waiters::Waiters;
-use smp_scheduling::way::{NotesTooLate, NothingWaitsForLeft, OneQueue};
+use smp_scheduling::way::{NotesTooLate, NothingWaitsForLeft, OneQueue, Way};
 
 use super::meeting::{ENOUGH, Edge, MOST_ROUNDS, Meeting, NO_ANSWER_US};
 use super::{LIMIT_US, Tries, counts};
 use crate::tasks::{self, NO_END, QueueLock, Sharing, Watched};
-use crate::{apic, cpu};
+use crate::{apic, cpu, run, wake};
 
 pub fn all(tries: &mut Tries) {
     for cpus in counts() {
@@ -40,6 +40,9 @@ pub fn all(tries: &mut Tries) {
         if cpu::is_emulated() {
             stack_in_use::<Watched<NothingWaitsForLeft>>(tries, cpus, true);
         }
+    }
+    if wake::there() > 2 {
+        gives_up::<Watched<OneQueue>>(tries);
     }
 }
 
@@ -110,6 +113,9 @@ pub fn waker_goes_on<W: Sharing>(
     sleepers: usize,
     lies_expected: bool,
 ) {
+    /// On one machine they took between 1 and 13 s, and what hangs must not look like what is slow.
+    const ENOUGH_US: u64 = 5_000_000;
+
     let most = MOST_ROUNDS;
     let meeting = Meeting::new();
     let answered = [const { AtomicU64::new(0) }; cpu::MOST];
@@ -137,8 +143,16 @@ pub fn waker_goes_on<W: Sharing>(
             }
         }
         let mut edge = Edge::new();
+        let first_round = cpu::now();
         for round in 1.. {
-            let is_last = round == most || lay.load(Relaxed) == ENOUGH;
+            let so_far = needed.load(Relaxed);
+            // Whatever comes out of the last one.
+            let is_enough = !lies_expected
+                && cpu::now() - first_round > apic::from_us(ENOUGH_US)
+                && [so_far, so_far + 1]
+                    .iter()
+                    .all(|needed| on_both_sides(round, *needed));
+            let is_last = round == most || is_enough || lay.load(Relaxed) == ENOUGH;
             let round = if is_last { most } else { round };
             asked.store(round, Release);
             let mut first_needs_message = false;
@@ -152,7 +166,10 @@ pub fn waker_goes_on<W: Sharing>(
             let begin = cpu::now();
             let [mut is_late, mut has_called_all] = [false; 2];
             tasks::longest_step();
+            let mut looks = 0;
             while !answered.iter().all(|last| last.load(Acquire) == round) {
+                looks += 1;
+                run::looked(round, looks);
                 if !has_called_all && cpu::now() - begin > apic::from_us(NO_ANSWER_US) {
                     if (0..cpus).any(tasks::halts_uncalled) {
                         has_called_all = true;
@@ -188,15 +205,121 @@ pub fn waker_goes_on<W: Sharing>(
          needed_a_message={needed} lay_in_queue={lay} late={late} latest_us={latest} \
          a_cpu_did_not_get_on_for_us={its_step}",
         W::NAME,
-        W::NOTED,
+        W::Way::NOTED,
     );
-    // On both sides of the edge, otherwise nothing was tried.
-    let both_sides = (rounds / 10..rounds - rounds / 10).contains(&needed);
     tries.ends(if lies_expected {
         lay >= ENOUGH
     } else {
-        lay == 0 && both_sides
+        lay == 0 && on_both_sides(rounds, needed)
     });
+}
+
+/// A task wakes a second one and gives up at once. Its CPU takes the second one itself, and the first one is
+/// ready again. For that a third CPU is called, and the message comes out of `left`, as the old stack has to be
+/// left first. Mostly nothing is lost without it: the CPU that was called for the second task finds the
+/// first one. But the third one counts as called from then on, and nobody calls it again. So as soon as
+/// it halts again, it gets a task to which the two others do not come.
+///
+/// For three CPUs: with more another one that halts would do.
+pub fn gives_up<W: Sharing>(tries: &mut Tries) {
+    const CPUS: usize = 3;
+    const ROUNDS: u64 = 200;
+    const FIRST: usize = 0;
+    const SECOND: usize = 1;
+    const THIRD: usize = 2;
+
+    // Of the second and the third task: the last round in which they ran.
+    let [second, third, over, its_cpu] = [const { AtomicU64::new(0) }; 4];
+    let [rounds, needed, lay, late, latest] = [const { AtomicU64::new(0) }; 5];
+    let others_halt = || {
+        let own = cpu::this().number();
+        (0..CPUS).all(|cpu| cpu == own || tasks::halts(cpu))
+    };
+    let ran = tasks::on::<W>(CPUS, CPUS, "gives_up", LIMIT_US, NO_END, &|task| {
+        if task != FIRST {
+            for round in 1.. {
+                tasks::sleep::<W>();
+                if over.load(Acquire) == u64::MAX {
+                    return;
+                }
+                if task == THIRD {
+                    third.store(round, Release);
+                    continue;
+                }
+                its_cpu.store(cpu::this().number() as u64, Relaxed);
+                second.store(round, Release);
+                while over.load(Acquire) < round {
+                    core::hint::spin_loop();
+                }
+            }
+        }
+        for round in 1..=ROUNDS {
+            while !others_halt() {
+                core::hint::spin_loop();
+            }
+            let before = cpu::this().number();
+            tasks::wake::<W>(SECOND);
+            tasks::give_up::<W>();
+            while second.load(Acquire) < round {
+                core::hint::spin_loop();
+            }
+            // Otherwise the CPU that was called was faster, and there was nothing to put back.
+            let own = cpu::this().number();
+            needed.fetch_add(u64::from(own != before), Relaxed);
+            let its = its_cpu.load(Relaxed) as usize;
+            let other = (0..CPUS).find(|cpu| ![own, its].contains(cpu)).unwrap();
+            while !tasks::halts(other) {
+                core::hint::spin_loop();
+            }
+
+            let begin = cpu::now();
+            tasks::wake::<W>(THIRD);
+            let mut is_late = false;
+            while third.load(Acquire) < round {
+                if !is_late && cpu::now() - begin > apic::from_us(NO_ANSWER_US) {
+                    if tasks::halts_uncalled(other) {
+                        lay.fetch_add(1, Relaxed);
+                        break;
+                    }
+                    is_late = true;
+                    late.fetch_add(1, Relaxed);
+                }
+                core::hint::spin_loop();
+            }
+            latest.fetch_max(cpu::now() - begin, Relaxed);
+            rounds.fetch_add(1, Relaxed);
+            over.store(round, Release);
+            // The second one sleeps now, and its CPU takes what has lain there.
+            while third.load(Acquire) < round {
+                core::hint::spin_loop();
+            }
+            if lay.load(Relaxed) == ENOUGH {
+                break;
+            }
+        }
+        while !others_halt() {
+            core::hint::spin_loop();
+        }
+        over.store(u64::MAX, Release);
+        tasks::wake::<W>(SECOND);
+        tasks::wake::<W>(THIRD);
+    });
+    let [rounds, needed, lay, late] = [rounds, needed, lay, late].map(AtomicU64::into_inner);
+    print!(
+        "GIVES_UP way={} cpus={CPUS} ended={} rounds={rounds} put_back_by_left={needed} \
+         lay_in_queue={lay} late={late} latest_us={}",
+        W::NAME,
+        ran.ended,
+        apic::to_us(latest.into_inner()),
+    );
+    // Otherwise nothing was tried.
+    let often_enough = needed >= rounds / 10;
+    tries.ends(ran.ended == CPUS && often_enough && lay == 0);
+}
+
+/// Whether enough of the rounds were on each side of the edge. Otherwise nothing was tried.
+fn on_both_sides(rounds: u64, needed: u64) -> bool {
+    rounds >= 100 && (rounds / 10..rounds - rounds / 10).contains(&needed)
 }
 
 /// How a task waits for something that another one makes ready.
@@ -246,6 +369,9 @@ impl Waits {
 /// what it waits for. If no answer comes, nobody was called for it and the CPU on which it slept halts, the
 /// wakeup was lost. Then it wakes once more, and that finds the task in the list.
 fn looks_and_notes(tries: &mut Tries, cpus: usize, pairs: usize, waits: Waits) {
+    if !tries.may_run::<OneQueue>() {
+        return;
+    }
     #[repr(align(128))]
     struct Pair {
         list: List,

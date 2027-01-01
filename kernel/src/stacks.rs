@@ -78,6 +78,20 @@ impl Stack {
     }
 }
 
+/// Prints the stack that a stack pointer belongs to. While a CPU goes from one task to the next it can still be
+/// on the stack of the old one, and then this says so.
+pub struct Around(pub u64);
+
+impl fmt::Display for Around {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        // That of an empty stack is its end.
+        match Stack::all().find(|stack| stack.whole().contains(&(self.0 - 1))) {
+            Some(stack) => write!(f, "{stack}"),
+            None => write!(f, "none"),
+        }
+    }
+}
+
 impl fmt::Display for Stack {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         let (cpu, kind) = match self {

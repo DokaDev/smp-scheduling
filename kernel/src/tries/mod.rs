@@ -8,7 +8,7 @@ mod steps;
 mod wakeups;
 mod ways;
 
-use smp_scheduling::way::Queues;
+use smp_scheduling::way::{Queues, Way};
 
 use crate::tasks::{self, NO_END, Ran, Sharing};
 use crate::{apic, cpu, wake};
@@ -18,7 +18,10 @@ use meeting::ENOUGH;
 /// For one try with any number of CPUs. It takes a second at most, without KVM too.
 const LIMIT_US: u64 = 20_000_000;
 
-/// A CPU that has halted beside a task that it could run for so long was not only late.
+/// A CPU that has halted beside a task that it could run for so long was not only late. This can hardly fail,
+/// as most tries are over sooner, and with messages that were not sent the time was no longer than without that
+/// mistake. What notices a CPU that is not called is `waker_goes_on`, `gives_up`, `timer_calls` and the
+/// steps.
 const STAYS_US: u64 = 500_000;
 
 pub struct Tries {
@@ -29,6 +32,12 @@ pub struct Tries {
 }
 
 impl Tries {
+    /// Without `Watched` nothing stops a CPU that goes to a stack which another one has not left, and that
+    /// damages it. So such a try is only made while none has gone wrong.
+    fn may_run<W: Sharing>(&self) -> bool {
+        W::IS_WATCHED || self.made == self.as_expected
+    }
+
     /// Ends the line that says what came out.
     fn ends(&mut self, as_expected: bool) {
         self.ends_with(as_expected, false);
@@ -67,14 +76,14 @@ fn counts() -> impl Iterator<Item = usize> {
 /// For tries that are not about turns. A CPU compares the queues after a number of turns, so a way that
 /// evens out needs turns that end.
 const fn turn_if_needed<W: Sharing>() -> u64 {
-    if W::EVENS.is_some() { 50 } else { NO_END }
+    if W::Way::EVENS.is_some() { 50 } else { NO_END }
 }
 
 /// Whether tasks have changed the CPU, or not, as the way says.
 fn moves_fit<W: Sharing>(ran: &Ran, cpus: usize, tasks: usize) -> bool {
-    match W::QUEUES {
+    match W::Way::QUEUES {
         Queues::One => ran.moves > 0 || cpus == 1 || tasks <= cpus,
-        Queues::Each => ran.moves == 0 || W::TAKES.is_some() || W::EVENS.is_some(),
+        Queues::Each => ran.moves == 0 || W::Way::TAKES.is_some() || W::Way::EVENS.is_some(),
     }
 }
 
@@ -92,10 +101,11 @@ pub fn all() -> bool {
         ways::with_own_queues(&mut tries);
         steps::with_own_queues(&mut tries);
     } else {
-        registers::all(&mut tries);
+        // In `registers` nothing is `Watched`, so that comes last.
         wakeups::all(&mut tries);
         interrupts::all(&mut tries);
         steps::all(&mut tries);
+        registers::all(&mut tries);
     }
     println!("TRIES {} as_expected={}", tries.made, tries.as_expected);
     tries.made == tries.as_expected

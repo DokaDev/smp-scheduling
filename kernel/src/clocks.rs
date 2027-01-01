@@ -1,5 +1,11 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-//! How far the clock of each CPU is from that of the first one.
+//! How far the clock of each CPU is from that of the first one, while both do nothing but compare them.
+//!
+//! That holds until one of the two halts or is taken away. With KVM its clock can be ahead of all others
+//! after that, until it has halted for longer than it is ahead: docs/clocks.md. In 7 of 9000 short tries a
+//! CPU read a time that another one had written before and that its own clock had not reached, by 3 us to
+//! 2 ms. The comparison showed less than 1 us in the same boots. So no try takes times from two CPUs where
+//! a short one decides.
 
 use core::sync::atomic::{
     AtomicU64,
@@ -9,24 +15,14 @@ use core::sync::atomic::{
 use crate::cpu::now_in_order;
 use crate::{apic, run, wake};
 
-/// A task that has moved must not find a time before the one that it slept until. The shortest turn is
-/// 50 us, and nothing in the tries decides by less.
+/// The shortest turn is 50 us. Clocks that are further apart than this all the time are not one clock.
 const MOST_APART_US: u64 = 10;
-
-/// What came out last, in steps of the time stamp counter.
-static APART: AtomicU64 = AtomicU64::new(0);
-
-/// So far apart can the clocks of two CPUs be, by the last comparison.
-pub fn apart() -> u64 {
-    APART.load(Relaxed)
-}
 
 /// Alternately the first CPU looks at its clock, the other one at its own, and the first one again. The
 /// look of the other one lies between the two, so each round limits the difference on both sides. Of all
 /// rounds the tightest limits count. Called by the first CPU, with interrupts off.
 pub fn compare() -> bool {
     let mut good = true;
-    let mut widest = 0;
     for other in 1..wake::there() {
         let [low, high] = compare_with(other);
         // In steps the other clock is at least `low` and at most `high` before the first one. If no number
@@ -34,7 +30,6 @@ pub fn compare() -> bool {
         let most = low.unsigned_abs().max(high.unsigned_abs());
         let is_good = low <= high && most <= apic::from_us(MOST_APART_US);
         good &= is_good;
-        widest = widest.max(most);
         println!(
             "CLOCKS cpu={other} ahead_of_the_first_by_ns={}..{} {}",
             in_ns(low),
@@ -42,7 +37,6 @@ pub fn compare() -> bool {
             if is_good { "ok" } else { "NOT_EXPECTED" }
         );
     }
-    APART.store(2 * widest, Relaxed);
     good
 }
 

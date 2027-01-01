@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 //! The other ways to share the tasks, and to keep two CPUs off one stack. All of them make the same tries.
-//! They are `Watched`, and what stops a CPU there could hide a mistake. So each makes `mixed` without that too.
+//! They are `Watched`, and what stops a CPU there could hide a mistake. So each makes `mixed` without that too,
+//! but not with KVM.
 
 use core::sync::atomic::{
     AtomicBool, AtomicU64, AtomicUsize,
@@ -8,7 +9,7 @@ use core::sync::atomic::{
 };
 
 use smp_scheduling::way::{
-    Both, EveningOut, Fixed, LockHeld, OneQueue, PassedOver, Taking, WaitedFor,
+    Both, EveningOut, Fixed, LockHeld, OneQueue, PassedOver, Queues, Taking, WaitedFor, Way, Woken,
 };
 
 use super::meeting::{Edge, Meeting};
@@ -66,10 +67,23 @@ fn old_ones<W: Sharing>(tries: &mut Tries) {
         wakeups::in_turns::<W>(tries, cpus, cpus, 50);
         interrupts::woken_by_interrupts::<W>(tries, cpus, TASKS);
         interrupts::until_a_time::<W>(tries, cpus, TASKS);
-        // Each round costs messages, and more CPUs do nothing else than these two.
-        if cpus == 2 {
-            wakeups::waker_goes_on::<W>(tries, cpus, 1, false);
+        // Where a CPU goes on with what it has, the timer calls no other one.
+        if cpus > 1 && W::LOOKS_AGAIN {
+            interrupts::timer_calls::<W>(tries, cpus);
         }
+    }
+    // Where the task that was woken goes to the queue of another CPU, its waker has nothing to take.
+    let takes_it = matches!(
+        (W::Way::QUEUES, W::Way::WOKEN),
+        (Queues::One, _) | (_, Woken::WhereItIsWoken)
+    );
+    if wake::there() > 2 && takes_it {
+        wakeups::gives_up::<W>(tries);
+    }
+    // Each round costs messages, and more CPUs do nothing else than these. With three the messages that
+    // come out of `left` are needed too, but not in the ways that put the old task back before.
+    for cpus in 2..=wake::there().min(3) {
+        wakeups::waker_goes_on::<W>(tries, cpus, cpus - 1, false);
     }
     new_ones::<W>(tries);
 }
@@ -88,10 +102,10 @@ fn new_ones<W: Sharing>(tries: &mut Tries) {
     }
 }
 
-/// Here nothing stops a CPU that goes to a stack which another one has not left. So only if no try before
-/// has gone wrong: it would damage the stacks.
+/// Here nothing stops a CPU that goes to a stack which another one has not left. So without KVM only, and see
+/// `Tries::may_run`.
 fn unwatched<W: Sharing>(tries: &mut Tries) {
-    if tries.made != tries.as_expected {
+    if !cpu::is_emulated() {
         return;
     }
     for cpus in counts() {
@@ -106,6 +120,9 @@ fn mixed<W: Sharing>(tries: &mut Tries, cpus: usize, tasks: usize) {
     const ROUNDS: u64 = 60;
     const LOOPS: u64 = 20_000;
 
+    if !tries.may_run::<W>() {
+        return;
+    }
     let wrong = AtomicU64::new(0);
     let before = apic::sent_count();
     let ran = tasks::on::<W>(cpus, tasks, "mixed", LIMIT_US, 50, &|task| {
@@ -125,6 +142,9 @@ fn mixed<W: Sharing>(tries: &mut Tries, cpus: usize, tasks: usize) {
         }
     });
     let wrong = wrong.into_inner();
+    let looks = || (0..cpus).map(tasks::looks_of);
+    // One that comes so late may have left all turns to the others.
+    let late = looks().position(|(came_after, _)| 2 * came_after >= ran.turns);
     print!(
         "MIXED way={} watched={} cpus={cpus} tasks={tasks} ended={} turns={} moves={} cuts={} halts={} \
          messages={} wrong={wrong}",
@@ -137,7 +157,15 @@ fn mixed<W: Sharing>(tries: &mut Tries, cpus: usize, tasks: usize) {
         ran.halts,
         apic::sent_count() - before,
     );
-    tries.ends(ran.ended == tasks && moves_fit::<W>(&ran, cpus, tasks) && wrong == 0);
+    print!(" first_look_after_turns=");
+    looks().for_each(|(came_after, _)| print!("{came_after},"));
+    print!(" longest_without_a_look_us=");
+    looks().for_each(|(_, unasked)| print!("{},", apic::to_us(unasked)));
+    if let Some(cpu) = late {
+        print!(" late_cpu={cpu}");
+    }
+    let moves_fit = moves_fit::<W>(&ran, cpus, tasks) || late.is_some() && ran.moves == 0;
+    tries.ends(ran.ended == tasks && moves_fit && wrong == 0);
 }
 
 /// A task waits for the end of another one and then starts a new one with its number, on the same stack.
@@ -221,7 +249,7 @@ fn alone<W: Sharing>(tries: &mut Tries, cpus: usize) {
     // Without taking, a CPU that has halted compares the queues from time to time. It sees how many lie in
     // the other one, and not whether anything runs there: one that is about to take its only task looks
     // like one that has two.
-    let may_move = W::EVENS.is_some() && W::TAKES.is_none();
+    let may_move = W::Way::EVENS.is_some() && W::Way::TAKES.is_none();
     // At most one for each wakeup, and two for each other CPU: to begin, and at the end.
     let few_messages = messages <= SLEEPS + 2 * (cpus as u64 - 1);
     tries.ends(ran.ended == 1 && (ran.moves == 0 || may_move) && few_messages);
@@ -230,6 +258,11 @@ fn alone<W: Sharing>(tries: &mut Tries, cpus: usize) {
 /// All tasks begin on the first CPU. They go on until each CPU has had one, if the way shares them, but only
 /// for as long as a CPU may halt beside a ready task: the machine underneath may take a CPU away for longer
 /// than the tasks need. With KVM one got its first task after 35 ms.
+///
+/// This shows that the tasks get from one queue to all CPUs, and it is the only try that notices a CPU that
+/// never takes one from another. It does not show that a CPU that has halted is called: all tasks are ready
+/// before the CPUs come, so each of them finds one when it looks for the first time. `in_turns`,
+/// `waker_goes_on` and the steps show that.
 fn all_on_one<W: Sharing>(tries: &mut Tries, cpus: usize) {
     const TURN_US: u64 = 200;
     /// Of each task, at least.
@@ -243,7 +276,7 @@ fn all_on_one<W: Sharing>(tries: &mut Tries, cpus: usize) {
         tasks,
         on: &|_| 0,
     };
-    let shares = W::LOOKS_AGAIN || W::EVENS.is_some();
+    let shares = W::LOOKS_AGAIN || W::Way::EVENS.is_some();
     let some_wait = || {
         shares
             && first[..cpus]
@@ -281,10 +314,10 @@ fn all_on_one<W: Sharing>(tries: &mut Tries, cpus: usize) {
 }
 
 /// One task more than CPUs, and none gives up. How equally the time is spread is only printed: on a computer
-/// that others use too it says as much about them. But each task has to get some, and no CPU may halt
-/// before the end, as there is always a task for it. Evening out alone does not promise that: who compares
-/// at the start can take the only task of a CPU that has not begun yet, and that one may halt until it
-/// compares. Without KVM one halted in 101 of 200 tries, in the first 5 of 50 ms.
+/// that others use too it says as much about them. But each task has to get some, and no CPU that has had
+/// one may halt before the end, as there is always a task for it. Evening out alone does not promise that:
+/// who compares at the start can take the only task of a CPU that has not begun yet, and that one may halt
+/// until it compares. Without KVM one halted in 101 of 200 tries, in the first 5 of 50 ms.
 fn shares<W: Sharing>(tries: &mut Tries, cpus: usize) {
     const TURN_US: u64 = 500;
     const TURNS: u64 = 100;
@@ -302,7 +335,7 @@ fn shares<W: Sharing>(tries: &mut Tries, cpus: usize) {
             // In this order. CPUs do halt when tasks have ended, and the clock of this one may be behind.
             // But each task has seen or written this word before it ends, so whoever sees such a halt sees
             // that too.
-            let so_far = tasks::halt_count();
+            let so_far = tasks::halts_after_work();
             if is_over.load(Acquire) {
                 return;
             }
@@ -324,6 +357,6 @@ fn shares<W: Sharing>(tries: &mut Tries, cpus: usize) {
         ran.went_on,
         ran.moves
     );
-    let may_halt = W::EVENS.is_some() && W::TAKES.is_none();
+    let may_halt = W::Way::EVENS.is_some() && W::Way::TAKES.is_none();
     tries.ends(ran.ended == tasks && least > 0 && (halts == 0 || may_halt));
 }

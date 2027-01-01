@@ -17,7 +17,7 @@ use core::sync::atomic::{
 
 use smp_scheduling::way::{
     EveningOut, Fixed, LockHeld, NotesTooLate, NothingWaitsForLeft, OneQueue, PassedOver, Queues,
-    Saved, Taking, WaitedFor, Woken,
+    Saved, Taking, WaitedFor, Way, Woken,
 };
 
 use super::meeting::ENOUGH;
@@ -207,7 +207,7 @@ fn two_wake(tries: &mut Tries) {
 /// gives up itself, and so its CPU takes it if it is in the queue. With a queue for each CPU only one that
 /// has nothing else takes from another one, so there it sleeps.
 fn loses_its_stack<W: Sharing>(tries: &mut Tries, goes_wrong: bool) {
-    let has_to_sleep = W::TAKES.is_some();
+    let has_to_sleep = W::Way::TAKES.is_some();
     let wakes_other = || {
         if has_to_sleep {
             tasks::wake::<W>(1);
@@ -225,7 +225,7 @@ fn loses_its_stack<W: Sharing>(tries: &mut Tries, goes_wrong: bool) {
             }
         },
         other_halts: has_to_sleep,
-        other_waits: matches!(W::SAVED, Saved::WaitedFor | Saved::LockHeld),
+        other_waits: matches!(W::Way::SAVED, Saved::WaitedFor | Saved::LockHeld),
         ..Parts::NONE
     };
     let gives_up = Parts {
@@ -254,7 +254,7 @@ fn loses_its_stack<W: Sharing>(tries: &mut Tries, goes_wrong: bool) {
         at_end: &|| tasks::wake::<W>(2),
         ..gives_up
     };
-    let gives_up = match (W::QUEUES, W::WOKEN) {
+    let gives_up = match (W::Way::QUEUES, W::Way::WOKEN) {
         (Queues::One, _) => Some(gives_up),
         (_, Woken::WhereItIsWoken) => Some(gives_up_in_own_queue),
         _ => None,
@@ -299,6 +299,9 @@ fn stop_everywhere<W: Sharing>(
     goes_wrong: bool,
     parts: &Parts,
 ) {
+    if !tries.may_run::<W>() {
+        return;
+    }
     for counter in [&CHOSEN, &BEGIN, &DONE, &DONE_AT, &WRONG_AT, &AT_END] {
         counter.store(0, Relaxed);
     }
@@ -428,15 +431,16 @@ fn stop_everywhere<W: Sharing>(
         ran.ended == count && wrong + wrong_later == 0
     };
     let least_done = if parts.other_waits {
-        0
-    } else if W::SAVED == Saved::LockHeld {
+        // It has to wait at most of them. The least that was seen is 88 of 555.
+        places / 8
+    } else if W::Way::SAVED == Saved::LockHeld {
         // The lock of the queue is held until `left`, so the second one can be done at about half of the
         // places. At some of them the machine underneath takes its CPU away.
         places / 4
     } else {
         places / 2
     };
-    let meets = W::SAVED == Saved::NotLookedAt;
+    let meets = W::Way::SAVED == Saved::NotLookedAt;
     tries.ends_with(
         as_expected && to_the_end.into_inner() && done > least_done,
         meets,

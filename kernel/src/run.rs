@@ -7,7 +7,7 @@
 
 use core::cell::UnsafeCell;
 use core::sync::atomic::{
-    AtomicUsize,
+    AtomicU64, AtomicUsize,
     Ordering::{AcqRel, Acquire, Relaxed, Release},
 };
 
@@ -36,6 +36,23 @@ static CURRENT: Current = Current(UnsafeCell::new(None));
 static READY: AtomicUsize = AtomicUsize::new(0);
 static BACK: AtomicUsize = AtomicUsize::new(0);
 
+/// For the report, if a try has a CPU that waits for others in rounds: the number of the round, and how
+/// often it has looked in there. One that is only slow has looked a few times, one that waits for good
+/// has looked for seconds. In a line of its own, as it is written in a loop.
+#[repr(align(128))]
+struct Looks(AtomicU64);
+static LOOKS: Looks = Looks(AtomicU64::new(0));
+
+/// Only one CPU of a run calls this.
+pub fn looked(round: u64, looks: u32) {
+    LOOKS.0.store(round << 32 | u64::from(looks), Relaxed);
+}
+
+pub fn looks() -> (u64, u32) {
+    let looks = LOOKS.0.load(Relaxed);
+    (looks >> 32, looks as u32)
+}
+
 pub fn ready() -> usize {
     READY.load(Acquire)
 }
@@ -62,6 +79,7 @@ pub fn on(cpus: &[usize], name: &'static str, limit_us: u64, task: &(dyn Fn(usiz
     );
     READY.store(0, Relaxed);
     BACK.store(0, Relaxed);
+    LOOKS.0.store(0, Relaxed);
     // SAFETY: nobody is called now, see below. The other lifetime is that of this call: it does not
     // return before all CPUs are done with it.
     unsafe {
