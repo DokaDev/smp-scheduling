@@ -2,7 +2,7 @@
 
 Research notes: more tasks than CPUs, on several CPUs. Which CPU runs which task, and how a task that waits is put to sleep and woken, x86_64.
 
-2027-01-01: begun, no results yet.
+2027-01-01: begun. Most tries are done, no times have been measured yet.
 
 ## Questions
 
@@ -26,6 +26,44 @@ Not looked at: priorities and deadlines, saving power, CPUs that share a cache i
 - Turning interrupts on and halting are one step only if interrupts were off before and nothing stands between them.
 - With 1 MiB for each of 8 tasks that take turns on one CPU, a turn begins with up to 0.94 ms of loading the caches again.
 
-What is to be tried and how: [plan.md](docs/plan.md). Mistakes put into the library, and who noticed them: [mistakes.md](docs/mistakes.md).
+## From the tries so far
+
+Commit 1e4301a, 14 boots without KVM and 13 with it, with 1 to 8 CPUs, one computer. Counted, not measured: nothing here says what is faster.
+
+**A wakeup that is lost**
+
+| | Right | Wrong |
+|---|---|---|
+| A task looks, and notes that it sleeps | notes first and looks again, or both behind one lock: none lost in 10,000 rounds of each pair of tasks | looks first: 3 lost after 7 to 136 rounds |
+| A CPU looks for a task, and notes that it halts | notes before the last look: none lost in 10,000 rounds | notes after it: 3 lost after 93 to 1,319 rounds |
+| A CPU turns interrupts on, and halts | in one step: none lost in 10,000 rounds | one after the other: 3 lost after 27 to 273 rounds |
+
+A try ends when it has lost 3 or a few more.
+
+**Two CPUs on one stack.** If nobody waits until a CPU has left the stack of a task, another CPU was on it too, 3 times or more within 14 to 1,438 turns (without KVM only). Four ways prevent it, and with each of them it did not happen: the CPU that leaves puts the task back itself, others pass the task over, they wait for it, or the lock of the queue is held until then.
+
+**9 tasks that compute, 8 CPUs, 50 ms.** Equal parts would be 44.4 ms. One boot each:
+
+| | Least and most with KVM | without KVM | Moved, with KVM |
+|---|---|---|---|
+| one queue | 44.1, 45.0 ms | 38.8, 48.0 ms | 592 |
+| a queue for each CPU, nobody moves tasks | 24.9, 50.1 | 23.9, 50.2 | 0 |
+| a CPU without work takes one | 24.7, 50.1 | 17.8, 50.3 | 1 |
+| each CPU compares from time to time | 39.6, 46.6 | 42.2, 47.1 | 170 |
+| both | 41.7, 45.9 | 41.4, 47.6 | 156 |
+
+Taking alone does not make the parts equal: no CPU runs out of work, so nobody takes anything, and two tasks share one CPU to the end.
+
+**A lock that lets tasks sleep.** No addition was lost behind it, without it 2,531 to 2,972 of about 3,190. With 32 tasks, of which as many as there are CPUs only work, on 1 to 8 CPUs:
+
+| Given back | Sleeps for one turn, mean | at most | Others that had it meanwhile, at most |
+|---|---|---|---|
+| handed to the next one | 0.99 to 1.00 | 1 | 53 |
+| free, but handed over to one that was woken in vain | 0.69 to 0.98 | 2 | 161 |
+| free for anybody | 0.41 to 0.91 | 100 | 3,071 |
+
+Looking in a loop first and sleeping after 200 µs, while the holder of the lock sleeps: whoever can see that the holder does not run looks once and sleeps, otherwise it looks 970 to 8,000 times.
+
+What is to be tried and how: [plan.md](docs/plan.md). Mistakes put in on purpose, and who noticed them: [in the library](docs/mistakes.md), [in the kernel](docs/mistakes-kernel.md).
 
 GPL-2.0-or-later.
