@@ -57,6 +57,9 @@ pub enum Step {
     StartAfterTheEnd(usize),
     /// Sleeps until then, and does not want the number.
     WaitForTheEnd(usize),
+    /// Waits in a loop until the number of this task is free, and takes it, but starts nothing.
+    Claim(usize),
+    GiveNumberBack(usize),
     Take(After),
     GiveBack(After),
     /// Looks in a loop as long as the holder runs, then `Take(Free)`.
@@ -314,8 +317,14 @@ impl<W: Way, const CPUS: usize, const TASKS: usize> Machine<W, CPUS, TASKS> {
                 if !here.claim_at_the_end(other) {
                     return Then::Repeats;
                 }
-                here.give_back(other);
+                self.send(here.give_back(other));
             }
+            Step::Claim(other) => {
+                while !here.claim(other) {
+                    Explored::pause();
+                }
+            }
+            Step::GiveNumberBack(other) => self.send(here.give_back(other)),
             Step::Take(After::Free) => return unless(self.free.take(here)),
             Step::Take(After::HandedOver) => return unless(self.handed.take(here)),
             Step::GiveBack(After::Free) => self.send(self.free.give_back(here)),

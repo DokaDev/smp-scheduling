@@ -50,6 +50,8 @@ struct Compared<W: Way, const CPUS: usize, const TASKS: usize> {
     handed_by_rules: Thing,
     count_by_rules: Thing,
     wants: [Option<Wants>; TASKS],
+    /// A number that a task has claimed, and with which it has not started anything yet.
+    claimed: [Option<usize>; TASKS],
     random: Random,
     now: Time,
     prints: bool,
@@ -74,6 +76,7 @@ impl<W: Way, const CPUS: usize, const TASKS: usize> Compared<W, CPUS, TASKS> {
             handed_by_rules: Thing::default(),
             count_by_rules: Thing::default(),
             wants: [None; TASKS],
+            claimed: [None; TASKS],
             random,
             now: 0,
             prints,
@@ -291,13 +294,30 @@ impl<W: Way, const CPUS: usize, const TASKS: usize> Compared<W, CPUS, TASKS> {
         if !has_it {
             self.change(here, cpu, Why::Sleeps);
         } else if let Wants::End(other) = wants {
-            if self.random.one_in(2) {
-                self.start(here, cpu, other);
-            } else {
-                here.give_back(other);
-                self.rules.tasks[other].place = Place::Nowhere;
-            }
+            self.claimed[task] = Some(other);
+            self.uses_number(here, cpu, task);
         }
+    }
+
+    fn give_one(&mut self, here: &Here<'_, Real, L, W, CPUS, TASKS>, cpu: usize) {
+        let thing = &mut self.count_by_rules;
+        thing.there += 1;
+        let first = (!thing.waits.is_empty()).then(|| thing.waits.remove(0));
+        let ready = first.map_or(0, |first| self.rules.wake(cpu, first));
+        self.call(cpu, "gives one", self.count.give(here), ready);
+    }
+
+    /// Starts a task with the number that this one has claimed, or gives it back.
+    fn uses_number(&mut self, here: &Here<'_, Real, L, W, CPUS, TASKS>, cpu: usize, task: usize) {
+        let Some(number) = self.claimed[task].take() else {
+            return;
+        };
+        if self.random.one_in(2) {
+            return self.start(here, cpu, number);
+        }
+        let ready = self.rules.set_free(cpu, number);
+        let calls = here.give_back(number);
+        self.call(cpu, &format!("gives {number} back"), calls, ready);
     }
 
     fn start(&mut self, here: &Here<'_, Real, L, W, CPUS, TASKS>, cpu: usize, task: usize) {
@@ -349,33 +369,38 @@ impl<W: Way, const CPUS: usize, const TASKS: usize> Compared<W, CPUS, TASKS> {
             }
             5 => {
                 self.give_back(here, cpu, task);
+                self.uses_number(here, cpu, task);
                 self.change(here, cpu, Why::Ends);
             }
             6..8 => self.wake_any(here, cpu),
             8 | 9 => {
                 let other = self.random.below(TASKS);
                 let free = self.rules.tasks[other].place == Place::Nowhere;
-                if self.same(cpu, &format!("claims {other}"), here.claim(other), free) {
-                    self.start(here, cpu, other);
+                if self.claimed[task].is_some() {
+                    self.uses_number(here, cpu, task);
+                } else if self.same(cpu, &format!("claims {other}"), here.claim(other), free) {
+                    self.rules.tasks[other].place = Place::Claimed;
+                    self.claimed[task] = Some(other);
+                    if self.random.one_in(2) {
+                        self.uses_number(here, cpu, task);
+                    }
                 }
             }
             10 => self.timer(here, cpu),
             11 if !has_one => self.ask(here, cpu, task, Wants::Free),
             12 if !has_one => self.ask(here, cpu, task, Wants::Handed),
             13 if !has_one => self.ask(here, cpu, task, Wants::One),
-            14 => {
-                let thing = &mut self.count_by_rules;
-                thing.there += 1;
-                let first = (!thing.waits.is_empty()).then(|| thing.waits.remove(0));
-                let ready = first.map_or(0, |first| self.rules.wake(cpu, first));
-                self.call(cpu, "gives one", self.count.give(here), ready);
-            }
+            14 => self.give_one(here, cpu),
             15 if !has_one => {
-                let other = self.random.below(TASKS);
-                // Two that wait for the same end, and one that waits for itself, are not allowed.
-                if other != task
-                    && self.rules.tasks[other].awaited.is_none()
-                    && self.rules.tasks[other].place != Place::Claimed
+                // Rather one that somebody has claimed: those are few.
+                let claimed = self.claimed.iter().flatten().copied().max();
+                let other = claimed.unwrap_or_else(|| self.random.below(TASKS));
+                // Two that wait for the same end, and one that waits for itself, are not allowed. And no
+                // circle: otherwise most of a sequence is the same question again and again.
+                if other > task
+                    && !has_one
+                    && self.claimed[task].is_none()
+                    && !self.wants.contains(&Some(Wants::End(other)))
                 {
                     self.ask(here, cpu, task, Wants::End(other));
                 }
@@ -442,6 +467,9 @@ impl<W: Way, const CPUS: usize, const TASKS: usize> Compared<W, CPUS, TASKS> {
                 let ready = self.rules.wake(cpu, task);
                 self.call(cpu, &format!("wakes {task}"), here.wake(task), ready);
             }
+        }
+        for _ in 0..self.count_by_rules.waits.len() {
+            self.give_one(&here, cpu);
         }
         // An interrupt: a CPU that had halted looks now.
         if self.rules.cpus[cpu].state == State::Halted {

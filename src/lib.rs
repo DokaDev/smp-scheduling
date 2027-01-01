@@ -54,7 +54,10 @@ pub enum Why {
     /// late. So it looks again at what it waits for.
     Sleeps,
     /// The same, and the wakeup comes at this time, from the timer of the CPU on which it fell asleep.
-    /// Nobody else wakes it meanwhile, not even too late for the task that had the number before.
+    /// Nobody else wakes it meanwhile, not even too late for the task that had the number before. A task
+    /// can get there without a mistake of the one that wakes: it has seen what the wakeup is about before
+    /// that came, and has gone on without sleeping. Then this sleep ends too early, and the next one
+    /// until a time stops with a message.
     SleepsUntil(Time),
     /// The running task has ended. Its number and its stack are free after `left`.
     Ends,

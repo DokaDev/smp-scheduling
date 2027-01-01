@@ -59,6 +59,8 @@ struct Task<M: Memory> {
     /// Of those that sleep until a time: the time, and who is next on that CPU.
     until: M::Plain,
     later: M::Plain,
+    /// Whether it is in such a list. Written by the CPU whose list it is.
+    timed: M::Word,
     /// The CPU that ran it last. While it is in a queue, `MOVED` may stand there too.
     last: M::Plain,
 }
@@ -159,6 +161,7 @@ impl<M: Memory, L: Lock<M>, W: Way, const CPUS: usize, const TASKS: usize>
                     noted: M::Plain::ZERO,
                     until: M::Plain::ZERO,
                     later: M::Plain::ZERO,
+                    timed: M::Word::ZERO,
                     last: M::Plain::ZERO,
                 }
             }; TASKS],
@@ -276,8 +279,8 @@ impl<M: Memory, L: Lock<M>, W: Way, const CPUS: usize, const TASKS: usize>
     }
 
     /// Of a claimed number with which no task was started.
-    pub fn give_back(&self, task: usize) {
-        self.all.tasks[task].used.store(FREE, Release);
+    pub fn give_back(&self, task: usize) -> Calls {
+        self.set_free(task)
     }
 
     /// A task with a claimed number, ready from now on. It begins on the CPU `on` if there is a choice.
@@ -395,11 +398,20 @@ impl<M: Memory, L: Lock<M>, W: Way, const CPUS: usize, const TASKS: usize>
         }
         // SAFETY: whoever makes a task ready is the only one who uses it until it is in the queue.
         let last = unsafe { self.all.tasks[task].last.read() };
-        if matches!(W::WOKEN, Woken::ToHalted)
-            && let Some(cpu) = self.claim_halted([last, self.cpu], |_| true)
-        {
-            self.insert(task, cpu);
-            return self.message(cpu);
+        if matches!(W::WOKEN, Woken::ToHalted) {
+            if W::TAKES.is_some() {
+                // Only looks. `put` takes the note away, when the task is in the queue. Otherwise that CPU
+                // can look in between, find another task, and go on with that one, while the one that had
+                // to get the other task finds nothing and halts.
+                let mut all = [last, self.cpu].into_iter().chain(0..CPUS);
+                return self.put(task, all.find(|cpu| self.has_halted(*cpu)).unwrap_or(last));
+            }
+            // Nobody else takes it from there. So this CPU is called in any case, and whoever wakes another
+            // task meanwhile has to find another one.
+            if let Some(cpu) = self.claim_halted([last, self.cpu], |_| true) {
+                self.insert(task, cpu);
+                return self.message(cpu);
+            }
         }
         self.put(task, last)
     }
@@ -515,6 +527,8 @@ impl<M: Memory, L: Lock<M>, W: Way, const CPUS: usize, const TASKS: usize>
                     break;
                 }
                 me.sleepers.write(task.later.read());
+                // Release: whoever finds it can use `later`.
+                task.timed.store(0, Release);
                 first
             };
             calls = calls.and(self.wake(task));
@@ -724,10 +738,10 @@ impl<M: Memory, L: Lock<M>, W: Way, const CPUS: usize, const TASKS: usize>
     /// Returns the next one for this CPU if it has got any.
     fn even_out(&self, evens: Evens, why: Why) -> Option<usize> {
         let from = self.longest()?;
-        // Each of the others has one more that it runs.
+        // Each of the others has one more that it runs, and this one too if its task only gives up.
         let own = self.queue().length.load(Relaxed);
         let many = |length: usize| {
-            let more = (length + usize::from(matches!(why, Why::Idle))).saturating_sub(own);
+            let more = (length + usize::from(!matches!(why, Why::GivesUp))).saturating_sub(own);
             if more >= evens.from {
                 (more / 2).max(1).min(length)
             } else {
@@ -964,6 +978,13 @@ impl<M: Memory, L: Lock<M>, W: Way, const CPUS: usize, const TASKS: usize>
             .find(|cpu| wanted(*cpu) && all >> cpu & 1 != 0 && self.claim_one(*cpu))
     }
 
+    fn has_halted(&self, cpu: usize) -> bool {
+        match W::HALTED {
+            Halted::EachAsked => self.all.cpus[cpu].halted.0.load(Relaxed) != 0,
+            Halted::OneWord => self.all.halted.0.load(Relaxed) >> cpu & 1 != 0,
+        }
+    }
+
     /// Whether this CPU had halted, and nobody else has called it.
     fn claim_one(&self, cpu: usize) -> bool {
         match W::HALTED {
@@ -1080,23 +1101,13 @@ impl<M: Memory, L: Lock<M>, W: Way, const CPUS: usize, const TASKS: usize>
         wakeups.load(Relaxed) != 0 && wakeups.fetch_add(ASLEEP, Acquire) != 0
     }
 
-    /// Whether it is in the list of those that sleep until a time on this CPU.
-    fn sleeps_here(&self, task: usize) -> bool {
-        // SAFETY: as in `due`.
-        unsafe {
-            let mut next = self.me().sleepers.read();
-            while next != NOBODY && next != task + 1 {
-                next = self.all.tasks[next - 1].later.read();
-            }
-            next != NOBODY
-        }
-    }
-
     fn sleeps_until(&self, task: usize, until: Time) {
-        debug_assert!(
-            !self.sleeps_here(task),
-            "task {task} was woken by somebody else"
+        let timed = &self.all.tasks[task].timed;
+        assert!(
+            timed.load(Acquire) == 0,
+            "task {task} is still in a list of times, somebody else has woken it"
         );
+        timed.store(1, Relaxed);
         // SAFETY: as in `due`.
         unsafe {
             self.all.tasks[task].until.write(until);

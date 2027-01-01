@@ -226,7 +226,8 @@ impl Rules {
         };
         let length = self.queues[other].len();
         let own = self.queues[cpu].len();
-        let more = (length + usize::from(why == Why::Idle)).saturating_sub(own);
+        // If its task only gives up, it runs one more too.
+        let more = (length + usize::from(why != Why::GivesUp)).saturating_sub(own);
         if more < evens.from {
             return;
         }
@@ -271,14 +272,7 @@ impl Rules {
         };
         let wakeups = self.tasks[task].wakeups;
         match why {
-            Why::Ends => {
-                let Some(waits) = self.tasks[task].awaited.take() else {
-                    self.tasks[task].place = Place::Nowhere;
-                    return 0;
-                };
-                self.tasks[task].place = Place::Claimed;
-                return self.wake(cpu, waits);
-            }
+            Why::Ends => return self.set_free(cpu, task),
             Why::Sleeps | Why::SleepsUntil(_) if wakeups == 0 => {
                 self.tasks[task].place = Place::Sleeps;
                 return 0;
@@ -288,6 +282,17 @@ impl Rules {
         }
         self.put(task, cpu);
         1
+    }
+
+    /// Nobody has the number any more, or the one that has waited for that. Returns how many tasks have
+    /// become ready by that.
+    pub fn set_free(&mut self, cpu: usize, task: usize) -> usize {
+        let Some(waits) = self.tasks[task].awaited.take() else {
+            self.tasks[task].place = Place::Nowhere;
+            return 0;
+        };
+        self.tasks[task].place = Place::Claimed;
+        self.wake(cpu, waits)
     }
 
     pub fn wake(&mut self, cpu: usize, task: usize) -> usize {
