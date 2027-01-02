@@ -46,6 +46,8 @@ enum How {
     Stays,
     /// The same, but it sleeps before, and is woken there.
     Back,
+    /// As `Back`, but the memory was in no cache, and the task has read it there.
+    ReadBack,
     /// The old CPU has read the memory. It was in no cache before, otherwise the new one would still have it from the
     /// last time.
     Read,
@@ -111,7 +113,8 @@ impl Passes {
 }
 
 fn moves(measured: &mut Measured, kib: usize, [from, to]: [usize; 2], how: How) {
-    if how == How::Read && !can_flush() {
+    let is_read = matches!(how, How::Read | How::ReadBack);
+    if is_read && !can_flush() {
         measured.check(false, "CLFLUSH is not there, or has lines of another size");
         return;
     }
@@ -135,7 +138,7 @@ fn moves(measured: &mut Measured, kib: usize, [from, to]: [usize; 2], how: How) 
         let expected = (memory.len() * (memory.len() - 1) / 2) as u64;
         for number in 0..tries {
             is_on(home);
-            if how == How::Read {
+            if is_read {
                 flush(memory);
                 read(memory);
             } else {
@@ -179,7 +182,7 @@ fn moves(measured: &mut Measured, kib: usize, [from, to]: [usize; 2], how: How) 
     };
     let helpers = match how {
         How::Stays => 0,
-        How::Back => 1,
+        How::Back | How::ReadBack => 1,
         _ => 2,
     };
     let cpus = to.max(home) + 1;
@@ -289,3 +292,9 @@ macro_rules! moves {
 const BLOCKS: [[Block; 7]; 5] = moves! { 4 32 256 1024 4096 };
 
 pub const MOVES: &[Block] = BLOCKS.as_flattened();
+
+/// For the two largest sizes only.
+pub const READ_BACK: &[Block] = &[
+    moves!(one 1024, 0, 1, "read_back", How::ReadBack),
+    moves!(one 4096, 0, 1, "read_back", How::ReadBack),
+];

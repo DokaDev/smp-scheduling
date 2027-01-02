@@ -22,8 +22,9 @@ const MOST_PIECES: usize = (2 * FOR_US / PIECE_US) as usize;
 
 #[derive(Clone, Copy)]
 pub struct Reference {
-    /// Rounds of `work` in a ms, the mean of all CPUs. Of each CPU it is that of its median piece, so that a gap does
-    /// not change it.
+    /// Rounds of `work` in a ms, of the fastest CPU. Of each CPU it is that of its median piece, so that a gap does not
+    /// change it. In some of these blocks with KVM a part of the CPUs had 0.8 of the speed of the others. The mean would
+    /// say then that all are slower.
     pub speed: u64,
     /// Of the slowest one.
     pub speed_least: u64,
@@ -53,7 +54,7 @@ static PIECES: [Pieces; MOST] = [const { Pieces(UnsafeCell::new([0; MOST_PIECES]
 /// With the first CPUs only, if they are not `there`.
 pub fn block(rounds: u64, there: usize) -> Reference {
     let all: [usize; MOST] = core::array::from_fn(|number| number);
-    let [speeds, gaps, gaps_steps, come] = [const { AtomicU64::new(0) }; 4];
+    let [fastest, gaps, gaps_steps, come] = [const { AtomicU64::new(0) }; 4];
     let speed_least = AtomicU64::new(u64::MAX);
     run::on(&all[..there], "reference", LIMIT_US, &|place| {
         // SAFETY: the place is the number of this CPU, and a run is over before the next one begins.
@@ -83,13 +84,13 @@ pub fn block(rounds: u64, there: usize) -> Reference {
                 (number + 1, steps + piece - median)
             });
         let speed = rounds * apic::from_us(1000) / median;
-        speeds.fetch_add(speed, Relaxed);
+        fastest.fetch_max(speed, Relaxed);
         speed_least.fetch_min(speed, Relaxed);
         gaps.fetch_add(number, Relaxed);
         gaps_steps.fetch_add(steps, Relaxed);
     });
     Reference {
-        speed: speeds.into_inner() / there as u64,
+        speed: fastest.into_inner(),
         speed_least: speed_least.into_inner(),
         gaps: gaps.into_inner(),
         gaps_steps: gaps_steps.into_inner(),

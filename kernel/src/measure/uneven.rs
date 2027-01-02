@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 //! Tasks of different lengths, all started by one task when all other CPUs have halted. How long it takes until the last
-//! one is done, beside the best that is possible: all work, divided by what the CPUs do together in the reference block.
+//! one is done, beside the best that is possible, if all CPUs were as fast as the fastest one in the reference block.
 
 use core::sync::atomic::{
     AtomicBool, AtomicU64, AtomicUsize,

@@ -139,7 +139,10 @@ fn shares<W: Sharing, const CPUS: usize>(measured: &mut Measured, conditions: &C
     let is_near = |part: u64, expected: u64| part.abs_diff(expected) * 100 <= expected * QUIET;
     // However fast the CPUs are: a task that computes has its CPU also while the computer underneath has taken that away.
     measured.check(
-        is_near(sum, measured.took * CPUS as u64),
+        is_near(
+            sum,
+            late.counters.time.saturating_sub(first.counters.time) * CPUS as u64,
+        ),
         "the times of all tasks are not that of the CPUs",
     );
     // What comes out with these two is known beforehand.

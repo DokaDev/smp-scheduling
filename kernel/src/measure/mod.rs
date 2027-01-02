@@ -354,6 +354,7 @@ fn kind_of_boot(kind: &str, store: &mut [(Measured, Counters); MOST_BLOCKS]) -> 
             &turns::GIVES_UP,
             wakes::WAKES,
             moves::MOVES,
+            moves::READ_BACK,
         ]
     };
     // Always first, and in this order. `SAME` too: some of the others need what it finds.
