@@ -199,7 +199,20 @@ Conclusion: this list serves an owner that goes on with what came **last**. If t
 | on another one that has halted | 8 µs | 37 µs |
 | the same, and something else wants the CPUs | 17 µs | more than 96 µs |
 
+- **A lock that is handed over to a task whose CPU is not running**: nothing was found for locks that let tasks sleep, neither with one queue nor with a queue for each CPU. What comes near is in the table at the end of this section.
 - The more often a CPU of the guest halts, the more the program loses. One program took 13 % longer alone in the machine, and 1660 % longer next to a second machine (§ 3.2).
 - Their remedy: a short time without work is spent in a loop, a long one is avoided by putting the tasks on **fewer** CPUs, so that the others stay halted (§ 4, § 5). Two collections of programs took 20 % and 17 % longer on average than without a virtual machine, instead of 55 % and 30 % (§ 7.1).
 - Conclusion: that is the opposite of what Lozi and others want, an idle CPU for each task that waits. They measured without a virtual machine, where waking costs less.
 - Conclusion: KVM of today looks in a loop itself before it lets a halted CPU go, see [wakeups.md](wakeups.md#in-a-virtual-machine). So these numbers do not carry over either.
+
+Near to a lock that is handed over while CPUs are taken away:
+
+| Source | Says | Number |
+|---|---|---|
+| Ding and others 2014, § 3.1, table 2 | waking a task on another CPU that has halted, while something else wants the CPUs. Not about handing over | 17 µs without, more than 96 µs in a virtual machine |
+| Linux, [paravirt-spinlocks.c L15-L19](https://github.com/torvalds/linux/blob/a79543c10b2022bbe6bc557a4c2f945f3b959e9e/arch/x86/kernel/paravirt-spinlocks.c#L15-L19) | in a virtual machine the lock with an order is replaced, "because fair locks have horrible lock 'holder' preemption issues". Locks that loop | none |
+| Mellor-Crummey and Scott 1991, § 4.3. Not read for this, by the notes on [locks](https://github.com/DokaDev/smp-locks/blob/main/docs/papers.md#the-holder-loses-its-cpu) | order of arrival wastes CPU time if those who wait can lose their CPU. Locks that loop | none noted there |
+| [Measurements of these locks](https://github.com/DokaDev/smp-locks/blob/main/docs/measurements.md#fewer-real-cpus), not a paper | three locks with an order, 8 CPUs on 4 real ones instead of 8. Locks that loop | 13 to 130 times as long for one turn |
+| Franke and others 2002, § 4.1 | free against handed over, two CPUs, no virtual machine. Another cause: each turn costs a wakeup | 1.1 to 2.6 times as many turns if free |
+
+Conclusion, from the code here and not from a source: handed over means that one certain task is next. With a queue for each CPU it lies in that of one certain CPU, and if all CPUs have work no other one takes it from there. If the machine underneath does not run that CPU, all who want the lock wait. Not measured yet.
