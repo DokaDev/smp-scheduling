@@ -108,7 +108,7 @@ fn additions<W: Sharing, const HANDED: u8>(
 
     let lock = Lock::<W, HANDED>::NEW;
     let number = AtomicU64::new(0);
-    let done = AtomicUsize::new(0);
+    let [begun, done] = [const { AtomicUsize::new(0) }; 2];
     let [slept, most_slept, most_passed, cut_off] = [const { AtomicU64::new(0) }; 4];
     let ran = tasks::on::<W>(cpus, tasks, "additions", LIMIT_US, TURN_US, &|task| {
         let works_for = |us| {
@@ -124,6 +124,11 @@ fn additions<W: Sharing, const HANDED: u8>(
                 tasks::give_up::<W>();
             }
             return;
+        }
+        // A CPU can come some ms later, and the first ones would be ready by then without having met anybody.
+        begun.fetch_add(1, Relaxed);
+        while begun.load(Relaxed) < adding {
+            tasks::give_up::<W>();
         }
         for round in 1..=each {
             let mut in_list_at = None;

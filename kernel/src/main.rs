@@ -84,11 +84,12 @@ extern "C" fn main(info: *const BootInfo) -> ! {
     good &= apic::are_rates_right();
     let timers = apic::timers();
     println!(
-        "TIMERS {} before_their_time={} set={} late_on_average_ns={}",
+        "TIMERS {} before_their_time={} set={} late_on_average_ns={} turns_given_more={}",
         timers.came,
         timers.early,
         timers.set,
-        apic::to_ns(timers.late) / timers.in_time.max(1)
+        apic::to_ns(timers.late) / timers.in_time.max(1),
+        tasks::turns_given_more()
     );
     // Each comes once at most for each time that it was set.
     good &= timers.came <= timers.set;

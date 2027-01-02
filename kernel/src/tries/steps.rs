@@ -127,6 +127,9 @@ struct Parts<'a> {
     /// The third one does that once and ends. The first one starts it again.
     third_ends: bool,
     at_end: &'a (dyn Fn() + Sync),
+    /// The first place, and how many further the next one is.
+    first: u64,
+    every: u64,
 }
 
 impl Parts<'_> {
@@ -143,6 +146,8 @@ impl Parts<'_> {
         third: &|| {},
         third_ends: false,
         at_end: &|| {},
+        first: 1,
+        every: 1,
     };
 }
 
@@ -394,18 +399,31 @@ fn loses_its_stack<W: Sharing>(tries: &mut Tries, goes_wrong: bool) {
         (_, Woken::WhereItIsWoken) => Some(gives_up_in_own_queue),
         _ => None,
     };
-    for (what, count, parts) in [("sleeps", 2, Some(sleeps)), ("gives_up", 3, gives_up)] {
-        let Some(parts) = parts else { continue };
-        let name = format_args!("{what} other=takes_it way={}", W::NAME);
-        stop_everywhere::<W>(tries, [2, count], name, goes_wrong, &parts);
+    let name = format_args!("sleeps other=takes_it way={}", W::NAME);
+    stop_everywhere::<W>(tries, [2, 2], name, goes_wrong, &sleeps);
+    if let Some(parts) = gives_up {
+        in_halves::<W>(tries, "gives_up other=takes_it", goes_wrong, &parts);
+    }
+}
+
+/// Each place begins at the start of the stretch, so the time grows with the square of the places. `give_up` has the
+/// most of them. So one try has every second place, and another one those between. Here a third task is ready.
+fn in_halves<W: Sharing>(tries: &mut Tries, what: &str, goes_wrong: bool, parts: &Parts) {
+    for first in [1, 2] {
+        let name = format_args!("{what} half={first} way={}", W::NAME);
+        let parts = Parts {
+            first,
+            every: 2,
+            ..*parts
+        };
+        stop_everywhere::<W>(tries, [2, 3], name, goes_wrong, &parts);
     }
 }
 
 /// Two stretches of what a task calls with interrupts on: calls that come back at once, and `give_up` while a third
-/// one is ready. One after the other, as each place begins at the start, so the time grows with the square of the
-/// places. At each place the timer of its own CPU comes and takes that from it, and it goes on with another one. What
-/// it has read of the first CPU must not be used then. That does harm only where the task changes: before that the
-/// stretch passes such a mistake.
+/// one is ready. At each place the timer of its own CPU comes and takes that from it, and it goes on with another one.
+/// What it has read of the first CPU must not be used then. That does harm only where the task changes: before that
+/// the stretch passes such a mistake.
 ///
 /// Without KVM an interrupt comes only between two blocks of instructions, and turning them off does not end
 /// one. So a mistake there never shows by chance. With the flag set each instruction is a block.
@@ -467,10 +485,9 @@ fn own_timer<W: Sharing>(tries: &mut Tries) {
         stretch: &|_| tasks::give_up::<W>(),
         ..parts
     };
-    for (what, parts) in [("wakes_sleeps_claims", come_back), ("gives_up", gives_up)] {
-        let name = format_args!("{what} other=own_timer way={}", W::NAME);
-        stop_everywhere::<W>(tries, [2, 3], name, false, &parts);
-    }
+    let name = format_args!("wakes_sleeps_claims other=own_timer way={}", W::NAME);
+    stop_everywhere::<W>(tries, [2, 3], name, false, &come_back);
+    in_halves::<W>(tries, "gives_up other=own_timer", false, &gives_up);
 }
 
 /// The last place for which the stretch was seen at its end, which is a halt or `trap_off`, with the flag
@@ -550,8 +567,9 @@ fn stop_everywhere<W: Sharing>(
     let finished = AtomicBool::new(false);
     let to_the_end = AtomicBool::new(false);
 
+    let all_places = || (parts.first..).step_by(parts.every as usize);
     let stepped = || {
-        for place in 1.. {
+        for place in all_places() {
             while waits.load(Acquire) < place {
                 core::hint::spin_loop();
             }
@@ -582,7 +600,7 @@ fn stop_everywhere<W: Sharing>(
             // wrong is not known.
             wrong_later.fetch_add(u64::from(is_wrong && !was_done), Relaxed);
             if is_over {
-                places.store(place - 1, Relaxed);
+                places.store((place - parts.first) / parts.every, Relaxed);
                 to_the_end.store(AT_END.load(Acquire) == place, Relaxed);
                 finished.store(true, Release);
                 (parts.at_end)();
@@ -592,7 +610,7 @@ fn stop_everywhere<W: Sharing>(
         }
     };
     let other = || {
-        for place in 1.. {
+        for place in all_places() {
             (parts.before_other)();
             waits.store(place, Release);
             while BEGIN.load(Acquire) < place {

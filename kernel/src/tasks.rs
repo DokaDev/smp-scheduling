@@ -268,6 +268,9 @@ pub struct Own {
     main: AtomicU64,
     /// When the turn of the task began.
     began: AtomicU64,
+    /// Until when it goes on at least, or 0. See `begin_turn`, which also counts how often a task got more.
+    goes_until: AtomicU64,
+    given_more: AtomicU64,
     /// How long after the end of the turn before its task has its own one, or `u64::MAX` if nothing ran here
     /// before. And how many turns began here right after one on another CPU. Only with `COUNTS_TIMES`.
     turn_late: AtomicU64,
@@ -323,6 +326,8 @@ impl Own {
             running: AtomicUsize::new(MAIN),
             main: AtomicU64::new(0),
             began: AtomicU64::new(0),
+            goes_until: AtomicU64::new(0),
+            given_more: AtomicU64::new(0),
             turn_late: AtomicU64::new(u64::MAX),
             together: AtomicU64::new(0),
             halts: AtomicU64::new(0),
@@ -769,7 +774,7 @@ fn until_all_ended<W: Sharing>() {
         let calls = own.calls.load(Acquire);
         act::<W>(|me| {
             halts = me.about_to_halt();
-            let due = due::<W>(me);
+            let due = due::<W>(own, me);
             // Two locked instructions on a line of all CPUs, so the form that is measured does without.
             waits_for_others = W::IS_WATCHED && W::LOOKS_AGAIN && due == u64::MAX && interval == 0;
             timer_at_the_latest(own, due);
@@ -835,7 +840,8 @@ fn look_in_a_loop<W: Sharing>() {
 }
 
 /// Asks the library something, or tells it what has happened, and sends the messages that come out. No
-/// other call to it in between.
+/// other call to it in between. As a function of its own it would cost a switch about 35 instructions more.
+#[inline(always)]
 pub fn act<W: Sharing>(what: impl FnOnce(&Me<'_, W>) -> Calls) {
     let _off = InterruptsOff::new();
     // SAFETY: interrupts are off, so this stays the CPU, and whoever else uses it here is done before or
@@ -890,7 +896,13 @@ unsafe fn change_by<W: Sharing>(why: Why, cut: bool, call: impl FnOnce(*mut u64,
     let mut next = Next::Same;
     act::<W>(|me| {
         next = me.next(why, now as usize);
-        timer_at_the_latest(cpu, due::<W>(me));
+        match next {
+            Next::Run(_) => begin_turn(cpu, now),
+            Next::Same if why == Why::GivesUp => begin_turn(cpu, now),
+            Next::Nothing => own.goes_until.store(0, Relaxed),
+            Next::Same => {}
+        }
+        timer_at_the_latest(cpu, due::<W>(cpu, me));
         Calls::NOBODY
     });
     if W::IS_WATCHED {
@@ -1046,9 +1058,11 @@ fn count_times(cpu: &Cpu, from: usize, to: usize, now: u64) {
     own.turn_late.store(late, Relaxed);
     let ran = &OF_TASKS[to].ran;
     ran.store(RUNS | (now - ran.load(Relaxed)), Relaxed);
-    let just_before = now.saturating_sub(apic::from_us(TOGETHER_US));
+    // To both sides: the other one can have looked at its clock a little later and been here first, and its clock can
+    // be ahead.
+    let apart = |other: &Cpu| other.tasks.began.load(Relaxed).abs_diff(now);
     let mut others = CPUS.iter().filter(|other| other.number() != cpu.number());
-    if others.any(|other| (just_before..now).contains(&other.tasks.began.load(Relaxed))) {
+    if others.any(|other| apart(other) < apic::from_us(TOGETHER_US)) {
         add_one(&own.together);
     }
 }
@@ -1149,8 +1163,40 @@ fn start_turn(cpu: &Cpu, task: usize, now: u64) {
     add_one(&task.turns);
 }
 
-fn due<W: Sharing>(me: &Me<'_, W>) -> u64 {
-    me.due().map_or(u64::MAX, |time| time as u64)
+fn due<W: Sharing>(cpu: &Cpu, me: &Me<'_, W>) -> u64 {
+    let time = me.due().map_or(u64::MAX, |time| time as u64);
+    // The library knows nothing of a turn that goes on for longer. Who sleeps until a time waits for its end too.
+    time.max(cpu.tasks.goes_until.load(Relaxed))
+}
+
+/// `next` can have waited for longer than the turn that it gives, for a lock or for the CPU that leaves the stack. Then
+/// the timer comes at once, and the task loses the CPU before its first instruction. Who takes it next waits for this
+/// CPU, and comes too late in the same way: with turns of 50 us that went on for more than 30 in a row. So if it
+/// happens twice in a row the turn begins anew, now.
+fn begin_turn(cpu: &Cpu, began: u64) {
+    if cpu.set_too_late.load(Relaxed) > 0 {
+        begin_turn_after_late_one(cpu, began);
+    } else {
+        cpu.tasks.goes_until.store(0, Relaxed);
+    }
+}
+
+#[cold]
+fn begin_turn_after_late_one(cpu: &Cpu, began: u64) {
+    let own = &cpu.tasks;
+    let turn = TURN.load(Relaxed);
+    let now = cpu::now();
+    let mut until = 0;
+    if now >= began.saturating_add(turn) {
+        until = now.saturating_add(turn);
+        add_one(&own.given_more);
+    }
+    own.goes_until.store(until, Relaxed);
+}
+
+/// Of all CPUs, since the start.
+pub fn turns_given_more() -> u64 {
+    all_cpus(|own| &own.given_more)
 }
 
 /// Setting the timer leaves the virtual machine. So one that comes too early stays as it is, and `timer`
@@ -1223,11 +1269,11 @@ extern "C" fn timer<W: Sharing>(rip: u64) {
     let mut over = false;
     act::<W>(|me| {
         let timer = me.timer(now as usize);
-        over = timer.over || is_cut_off;
+        over = timer.over && now >= cpu.tasks.goes_until.load(Relaxed) || is_cut_off;
         if !over {
             // Comparing the queues can be due already, and stays so until a CPU without a task looks again.
             // With the timer set to that, the next interrupt would come at once, and it would never look.
-            let due = Some(due::<W>(me)).filter(|time| *time > now);
+            let due = Some(due::<W>(cpu, me)).filter(|time| *time > now);
             timer_at_the_latest(cpu, due.unwrap_or(u64::MAX));
         }
         timer.calls
