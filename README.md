@@ -71,6 +71,6 @@ Taking alone does not make the parts equal if all tasks compute until the end: n
 
 Looking in a loop first and sleeping after 200 µs, while the holder of the lock sleeps: whoever can see that the holder does not run looks once and sleeps, otherwise it looks 970 to 1,020 times without KVM and 5,800 to 8,000 times with it.
 
-What is to be tried and how: [plan.md](docs/plan.md). Mistakes put in on purpose, and who noticed them: [in the library](docs/mistakes.md), [in the kernel](docs/mistakes-kernel.md).
+What is to be tried and how: [plan.md](docs/plan.md). The library in all orders of steps, how far that goes and what stays open: [all-orders.md](docs/all-orders.md). Mistakes put in on purpose, and who noticed them: [in the library](docs/mistakes.md), [in the kernel](docs/mistakes-kernel.md).
 
 GPL-2.0-or-later.
