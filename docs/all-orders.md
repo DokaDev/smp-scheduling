@@ -171,7 +171,7 @@ The three came to their end, and right, with up to 2 GiB of swap. How much of th
 
 ## What it does not say
 
-- Larger cases. 3 CPUs with 3 tasks, and 2 CPUs with 4, are the most in which all orders were tried. Two of the [mistakes](mistakes.md), 111 and 121, were noticed by none of the cases that ran. Each has a test of its own.
+- Larger cases. 3 CPUs with 3 tasks, and 2 CPUs with 4, are the most in which all orders were tried. Two of the [mistakes](mistakes.md), 111 and 121, were noticed by none of the cases that ran when they were last tried with them, at commit 399256e. Each has a test of its own.
 - That every task gets its turn. It is checked that an end can be reached from every state.
 - A wakeup that is left over, and one message for a CPU that goes on by itself, are allowed. The cases do not count them.
 - What smp-locks says about reads that get their value from a later write holds here as well.

@@ -16,7 +16,7 @@ Each one counts for the first test that noticed it, in this order:
 What this does not say:
 
 - How many of the 104 the explorer of all orders would notice too. It was asked only if nobody else had noticed.
-- Anything about the cases that take long, and about the ways that take half of the tasks or the newest one: the script leaves both out of the explorer. The comparison has these ways. For mistakes in the waiting and in the locks the explorer runs only the parts that use them.
+- Anything about the cases that take long, and little about the ways that take half of the tasks or the newest one: the script leaves both out of the explorer, except for two small cases that take half. The comparison has these ways. For mistakes in the waiting and in the locks the explorer runs only the parts that use them.
 - Anything about orders of memory that are too weak. The explorer makes 21 of them weaker in each of its runs, and all 21 go wrong. Two it does not make weaker, `orders()` in `tests/explorer/cases.rs` says why.
 - That there are no others. These are the ones that somebody thought of, 89 of them in the scheduler.
 
