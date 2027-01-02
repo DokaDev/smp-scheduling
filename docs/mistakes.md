@@ -1,28 +1,28 @@
 # Mistakes put into the library
 
-2027-01-01, commit 12c4639. One at a time, 138 of them, by `tests/mistakes.py`. They are in the lists, the waiting, the locks that sleep and the scheduler. Those in the kernel are not among them.
+2027-01-02, commit 4ccb653. One at a time, 142 of them, by `tests/mistakes.py`. They are in the lists, the waiting, the locks that sleep and the scheduler. Those in the kernel are not among them.
 
 Each one counts for the first test that noticed it, in this order:
 
 | Test | Noticed | What it does |
 |---|---|---|
-| comparison | 101 | the same steps in a second, slow version that was written from the rules, one step after the other |
+| comparison | 104 | the same steps in a second, slow version that was written from the rules, one step after the other |
 | place | 3 | looks what others find while a CPU is about to take a lock |
 | chance | 5 | how many turns lie between two comparisons of the queues |
 | claims | 1 | two CPUs wake tasks at the same time |
-| all orders | 23 | all orders of the steps of 2 or 3 CPUs, in small cases, with the memory of x86. One of them (77) did not come to an end: it used up 2 GiB, and without the mistake it does not |
+| all orders | 24 | all orders of the steps of 2 or 3 CPUs, in small cases, with the memory of x86. One of them (77) did not come to an end: it used up 2 GiB, and without the mistake it does not |
 | nobody | 5 | they change nothing that a caller could see |
 
 What this does not say:
 
-- How many of the 101 the explorer of all orders would notice too. It was asked only if nobody else had noticed.
+- How many of the 104 the explorer of all orders would notice too. It was asked only if nobody else had noticed.
 - Anything about the cases that take long, and about the ways that take half of the tasks or the newest one: the script leaves both out of the explorer. The comparison has these ways. For mistakes in the waiting and in the locks the explorer runs only the parts that use them.
-- Anything about orders of memory that are too weak. The explorer makes 20 of them weaker in each of its runs, and all 20 go wrong. Two it does not make weaker, `orders()` in `tests/explorer/cases.rs` says why.
+- Anything about orders of memory that are too weak. The explorer makes 21 of them weaker in each of its runs, and all 21 go wrong. Two it does not make weaker, `orders()` in `tests/explorer/cases.rs` says why.
 - That there are no others. These are the ones that somebody thought of, 89 of them in the scheduler.
 
-At commit 399256e nobody noticed 111 and 121. Since then there is a test for each. 121 needs two CPUs at the same moment, which the comparison does not have. 111 needs two CPUs that have halted while a third one moves three tasks or more, and the sequences of the comparison did not come to that. None of the cases of the explorer that ran noticed either of them.
+At commit 399256e nobody noticed 111 and 121. Since then there is a test for each. 121 needs two CPUs at the same moment, which the comparison does not have. 111 needs two CPUs that have halted while a third one moves three tasks or more, and the sequences of the comparison did not come to that. At that commit none of the cases of the explorer that ran noticed either of them. Now it is not asked any more.
 
-"Does not end" (5, 60, 63): the comparison used up 90 s of processor time. Without a mistake nothing took more than 18 s.
+"Does not end" (5, 60): the comparison used up 90 s of processor time. Without a mistake nothing took more than 19 s.
 
 In the tables, `one-queue-1-4` is the comparison with one queue, 1 CPU and 4 tasks. The ways have the names of the [plan](plan.md).
 
@@ -32,11 +32,11 @@ In the tables, `one-queue-1-4` is the comparison with one queue, 1 CPU and 4 tas
 |---|---|---|---|
 | 1 | append: the one before does not know the new one | comparison | `one-queue-1-4` |
 | 2 | append: the new one does not know the one before | comparison | `one-queue-1-4` |
-| 3 | prepend: into an empty list, the end is not noted | comparison | `one-queue-3-10` |
+| 3 | prepend: into an empty list, the end is not noted | comparison | `one-queue-2-3` |
 | 4 | prepend: the one behind does not know the new one | **nobody** | no effect: only the lock that hands over after one wakeup in vain puts a task at the front. As long as one stands there, the lock is held until that one gets it, so nobody behind it takes itself out |
 | 5 | take_first: follows the old link of the only one | comparison | does not end |
 | 6 | take_last: the only one stays the first | comparison | `taking-newest-2-3` |
-| 7 | take_out: the one behind keeps the old link | comparison | `one-queue-3-10` |
+| 7 | take_out: the one behind keeps the old link | comparison | `one-queue-2-3` |
 | 8 | take_out: the one before keeps the old link | comparison | `one-queue-3-10` |
 | 9 | take_out: does not see that it is the last | comparison | `one-queue-1-4` |
 | 10 | take_if: does not look at the last one | comparison | `passed-over-1-4` |
@@ -46,9 +46,9 @@ In the tables, `one-queue-1-4` is the comparison with one queue, 1 CPU and 4 tas
 | | Mistake | Noticed by | First case, or why nobody noticed |
 |---|---|---|---|
 | 11 | enter_unless: into the list a second time | comparison | `one-queue-1-4` |
-| 12 | enter_unless: who comes again waits behind all others | comparison | `one-queue-2-3` |
-| 13 | enter_unless: who comes again is like a new one | comparison | `one-queue-2-3` |
-| 14 | enter_unless: stays in the list when it need not wait | comparison | `one-queue-1-4` |
+| 12 | enter_unless: who comes again waits behind all others | comparison | `one-queue-1-4` |
+| 13 | enter_unless: who comes again is like a new one | comparison | `one-queue-1-4` |
+| 14 | enter_unless: stays in the list when it need not wait | comparison | `one-queue-2-3` |
 | 15 | enter_unless: looks before it has the lock | all orders | `waiters/at once` |
 | 16 | leave: always says that it was there | comparison | `one-queue-2-3` |
 | 17 | leave: stays in the list | comparison | `one-queue-1-4` |
@@ -72,8 +72,8 @@ In the tables, `one-queue-1-4` is the comparison with one queue, 1 CPU and 4 tas
 | 27 | handed over: does not look whether somebody waits | comparison | `one-queue-1-4` |
 | 28 | handed over: without the note that others wait | comparison | `one-queue-1-4` |
 | 29 | handed over: nobody gets it | comparison | `one-queue-1-4` |
-| 30 | after one: is never handed over | comparison | `one-queue-2-3` |
-| 31 | after one: who was woken is not noted | comparison | `one-queue-2-3` |
+| 30 | after one: is never handed over | comparison | `one-queue-1-4` |
+| 31 | after one: who was woken is not noted | comparison | `one-queue-1-4` |
 | 32 | after one: the others in the list are forgotten | comparison | `one-queue-1-4` |
 | 33 | after one: who got it still comes first the next time | comparison | `one-queue-1-4` |
 | 34 | free: the note is lost when it is given back | comparison | `one-queue-1-4` |
@@ -89,6 +89,10 @@ In the tables, `one-queue-1-4` is the comparison with one queue, 1 CPU and 4 tas
 | 44 | count, give: one at most | comparison | `one-queue-1-4` |
 | 135 | free: anybody can give it back | all orders | `wrong/free, one gives it back that does not have it` |
 | 136 | handed over: anybody can give it back | all orders | `wrong/handed over, one gives it back that does not have it` |
+| 139 | take_if_free: whoever takes it takes the note away | comparison | `one-queue-1-4` |
+| 140 | take_if_free: only if nobody waits | comparison | `one-queue-1-4` |
+| 141 | take_if_free: writes although somebody was quicker | all orders | `sleeping/free, one goes before who waits` |
+| 142 | take_if_free: who was woken still comes first the next time | comparison | `one-queue-1-4` |
 
 ## Scheduler
 
@@ -112,7 +116,7 @@ In the tables, `one-queue-1-4` is the comparison with one queue, 1 CPU and 4 tas
 | 60 | left: somebody stays on the stack | comparison | does not end |
 | 61 | left: the number of a task that ended stays used | comparison | `passed-over-1-4` |
 | 62 | left: the number is free before the stack is left | comparison | `one-queue-1-4` |
-| 63 | wake: one that is not asleep | comparison | does not end |
+| 63 | wake: one that is not asleep | comparison | `one-queue-1-4` |
 | 64 | wake, to halted: does not call it | comparison | `evening-out-to-halted-2-3` |
 | 65 | wake, to halted: calls a second one | comparison | `taking-to-halted-3-10` |
 | 66 | wake, to halted: takes the note before the task is there | all orders | `taking-to-halted/3 CPUs, each keeps its CPU` |
