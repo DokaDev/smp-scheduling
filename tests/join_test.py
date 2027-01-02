@@ -35,13 +35,15 @@ def logs(times=TIMES):
     return boots
 
 
-def join(boots, *options):
+def join(boots, *options, access=()):
     """What the tool prints, with the names of the logs cut to boot-1 to boot-3, and its exit status."""
     with tempfile.TemporaryDirectory() as folder:
-        names = [pathlib.Path(folder, f"boot-{number}") for number in range(1, len(boots) + 1)]
-        for name, lines in zip(names, boots):
+        names, others = ([pathlib.Path(folder, f"{word}-{number}") for number in range(1, len(some) + 1)]
+                         for word, some in (("boot", boots), ("access", access)))
+        for name, lines in zip([*names, *others], [*boots, *access]):
             name.write_text("\n".join(lines) + "\n")
-        result = subprocess.run([sys.executable, "-I", TOOL, *options, *names], capture_output=True, text=True)
+        result = subprocess.run([sys.executable, "-I", TOOL, *options, *names, *(["--access", *others] if access else [])],
+                                capture_output=True, text=True)
     return result.stdout.replace(f"{folder}/", "") + result.stderr, result.returncode
 
 
@@ -173,7 +175,7 @@ def main():
     text, status = join([boot(number, 100 if number <= 5 else 110) for number in range(1, 11)])
     check("as the kernel prints it", status == 0 and all(part in text for part in (
         "| one_queue | 10 % | 99 % | 101 % |", "| taking | same | 900 | 950 | 300 |", "| taking | loops | 800 |",
-        "nothing failed, the same rows in every boot", "| taking | 8 | 70 | 90 |",
+        "nothing failed, the same rows in every boot", "| taking | 8 | 70 | 90 |", " gaps for each ms of a CPU, of 2 k ns on average",
         "GIVES_UP way: how often each was the first one of its group in a round: taking 10",
         "GIVES_UP: 30 blocks ended by messages", "GIVES_UP: 60 blocks ended by time",
         "Boots that were made again: 10", "Server: real all", "Server: steal 0.55 (0.1 to 1)",
@@ -325,6 +327,120 @@ def main():
     check("messages for each turn, for each way to hand over the lock", status == 0 and all(
         f"| sleeps | {handed} | taking | 32 | 40000 | 0.998 | {each} | 1.02 |" in text
         for handed, each in (("always", "0.98"), ("free", "0.8"))) and "messages for each turn" in text, text)
+
+    def boots_of(kind, rows):
+        """One boot for each list of rows."""
+        return [[f"MEASURE kind={kind} cpus=8", *some, f"MEASURE_END rows={len(some)} failed=0"] for some in rows]
+
+    # Each boot has its own rate of the clock, so the values of two boots are less than a step apart. In the second boot
+    # there are no two that are one step apart.
+    looks = [((20, 80), (20, 90), (20, 80)), ((20.1, 80.3), (20.1, 80.3), (20.1, 80.3))]
+    text, status = join(boots_of("example", [[f"ROW CONTROL what={what} | round={which} ns={values[number]} expected=20"
+                                              for which, values in enumerate(boot, 1)
+                                              for number, what in enumerate(("empty", "hundred"))] for boot in looks]))
+    check("the step of the clock", status == 0 and "two looks at the clock in one boot, ns: 10\n" in text, text)
+
+    # One queue against own queues: 0.5 and 0.89 of it, then 0.9 and 1. The second name is not asked.
+    def limit_of(way, cpus, chance, parts):
+        return [f"ROW LIMIT way={way} cpus={cpus} work={work} chance={chance} | round=1 ns=1000 us=1000 turns=900 "
+                f"work_ns={part * cpus * 10000}" for work, part in zip((500, 1000, 2000, 5000), parts)]
+
+    rows = [*limit_of("taking", 1, "no", (90,) * 4), *limit_of("one_queue", 1, "no", (10,) * 4)]
+    for cpus, chance, parts in ((2, "no", (81, 90, 90, 90)), (4, "no", (72, 80, 82, 90)), (8, "yes", (45, 80, 81, 90))):
+        rows += [*limit_of("taking", cpus, chance, (90,) * 4), *limit_of("one_queue", cpus, chance, parts)]
+    rows += limit_of("one_queue_again", 8, "yes", (1,) * 4)
+    text, status = join(boots_of("example", [rows] * 2))
+    check("the longest work with which one queue is the limit", status == 0 and all(f"\n| {line} |\n" in text for line in (
+        "no | 2 | 0.9 | 1 | 1 | 1 | below 500", "no | 4 | 0.8 | 0.889 | 0.911 | 1 | 1 k",
+        "yes | 8 | 0.5 | 0.889 | 0.9 | 1 | 1 k")) and "\n| no | 1 | 0" not in text, text)
+
+    # The median of the boots is 40, and the other number of CPUs and the second name are not asked.
+    access = boots_of("other", [[f"ROW GIVES_UP way={way} cpus={cpus} | round=1 ns={ns}"
+                                 for way, cpus, ns in (("one_queue", 1, one), ("one_queue_again", 1, 70), ("one_queue", 8, 4000))]
+                                for one in (40, 30, 90)])
+    text, status = join(boots_of("example", [rows] * 2), access=access)
+    check("the calculated work", status == 0 and "than 0.9 | calculated |" in text and all(part in text for part in (
+        "An access to the queue, ns: 40 (30 to 90), 3 other boots\n", " | below 500 | 40 |\n", "1 | 1 k | 120 |\n",
+        "1 | 1 k | 600 |\n")), text)
+    for name, logs_of_access, reason in (
+        ("the access from another commit", [["COMMIT 1234567 kernel=1", *access[0]]], "the access is from another commit"),
+        ("no access", boots_of("other", [["ROW GIVES_UP way=one_queue cpus=8 | round=1 ns=1"]]), "no access: GIVES_UP"),
+        ("the access from a boot with a mistake", [[line.replace("failed=0", "failed=1") for line in access[0]]],
+         "access-1: 3 rows found, rows=3 failed=1"),
+    ):
+        text, status = join(boots_of("example", [rows] * 2), access=logs_of_access)
+        check(name, status == 1 and reason in text, text)
+
+    # The median of both that stayed is 102 in the first boot and 204 in the second one. The one that is far longer in the
+    # first boot itself does not hide the others of its round.
+    def passes(boot):
+        return [f"ROW MOVES kib=256 from=0 to={to} how={how} | round={which} first_ns={boot * first} "
+                f"second_ns={boot * (205 if first in (300, 900) else 204)}"
+                for how, to, firsts in (("stays", 1, (104, 104, 900)), ("stays_again", 1, (100, 100, 96)),
+                                        ("read", 1, (204, 205, 300)), ("read_back", 1, (150, 100, 700)),
+                                        ("written", 5, (199, 100, 400)))
+                for which, first in enumerate(firsts, 1)]
+
+    text, status = join(boots_of("example", [passes(1), passes(2)]))
+    check("first passes that were far longer", status == 0 and "\n| 256 | 4 (2) of 6, at most 2.94 | 2 (0) of 6, at most 6.86 | "
+          "2 (2) of 6, at most 8.82 | 0 (0) of 6, at most 0.98 | 2 (0) of 6, at most 3.92 | 6 (2) of 12, at most 6.86 | "
+          "4 (2) of 18, at most 8.82 | 6 of 12 |\n" in text, text)
+
+    # The largest share differs in each boot and nearly each round, the time does not.
+    rows = [[f"ROW GIVES_UP way={way} cpus=8 | round={which} ns={100 + which} cpu_least=50 cpu_most={most}"
+             for way, mosts in (("one_queue", (150, 160, 170)), ("one_queue_again", again)) for which, most in enumerate(mosts, 1)]
+            for again in ((120, 130, 180), (150, 165, 160))]
+    text, status = join(boots_of("example", rows))
+    check("two names, also by their shares", status == 0 and all(f"\n| GIVES_UP way=one_queue_again cpus=8 | {line} |\n" in text
+                                                                for line in (
+        "ns | 102 | 102 | 1.000 | 0 of 6", "cpu_least | 50 % | 50 % | 1.000 | 0 of 6",
+        "cpu_most | 160 % | 145 (130 to 160) % | 0.812 | 2 of 6")), text)
+    rows = rows[0] + [f"ROW GIVES_UP way={way} cpus={cpus} | round=1 ns={ns}"
+             for way, cpus, ns in (("one_queue", 2, 100), ("one_queue_again", 2, 80), ("taking", 2, 70), ("one_queue", 4, 100),
+                                   ("taking", 4, 90))]
+    text, status = join(boots_of("example", [rows] * 2))
+    check("the names of all groups", status == 0 and "\nNames, by group: 1.000 to 1.250 in 2 groups, none in 1\n" in text, text)
+
+    two = [boot(number, 100 if number <= 5 else 110) for number in range(1, 11)]
+    text, status = join(two, "--series", "2", "--least", "5")
+    alone, _ = join(two[5:], "--least", "5")
+    check("one series only", status == 0 and text.startswith("Series 2, 5 of 10 logs\n5 boots")
+          and text.split("\n", 1)[1] == alone and "| 110 " in text and "| 100 " not in text, text)
+    text, status = join(two, "--series", "3")
+    check("a series that is not there", status == 2 and "no log of series 3" in text, text)
+
+    # The shortest one is 100, in the first boot. In its rounds 2 and 3 a CPU was slow.
+    rows = [[f"ROW CONTROL what=empty | round={which} ns=20 expected=20 speed=200 speed_least={179 if boot == 1 and which > 1 else 180}"
+             for which in (1, 2, 3)]
+            + [f"ROW MESSAGE other={other} | round={which} sender_ns={ns} arrives_ns=900 halted_least_ns=1 halted_most_ns=2"
+               for other, sent in (("off", ((100, 116, 114), (130, 110, 120))[boot - 1]), ("halted_50", (100, 101, 102)),
+                                   ("halted_5000", (100, 200, 300)))
+               for which, ns in enumerate(sent, 1)]
+            + [f"ROW MOVES kib={kib} from=0 to=1 how={how} | round={which} first_ns={ns} second_ns=1"
+               for kib, how, first in ((32, "stays", (600, 750, 750)), (32, "written", (1, 2, 3)), (256, "stays", (1, 2, 3)))
+               for which, ns in enumerate(first, 1)] for boot in (1, 2)]
+    text, status = join(boots_of("example", rows))
+    lines = text.split("Rounds that took more than")[-1].split("\n\n")[1].splitlines()[2:]
+    check("rounds in the slower state", status == 0 and lines == [
+        "| MESSAGE other=halted_50 | sender_ns | 0 of 6 |  | 0 |", "| MESSAGE other=off | sender_ns | 3 of 6 | 1.09 | 1 |",
+        "| all MESSAGE | sender_ns | 3 of 12 |  | 1 |", "| MOVES kib=32 from=0 to=1 how=stays | first_ns | 4 of 6 | 1.25 | 2 |",
+        "| all MOVES | first_ns | 4 of 6 |  | 2 |"], text)
+
+    # 8 CPUs for 100 ns: 8 times 60 of work and 240, 320 and 80 of halting. The one that is fixed is not in it.
+    rows = [f"ROW UNEVEN way={way} first=short | round={which} took_ns=100 best_ns=60 halted_ns={halted} moves=1 sent=1"
+            for way, some in (("one_queue", (240, 320, 80)), ("fixed", (0, 0, 0))) for which, halted in enumerate(some, 1)]
+    text, status = join([[*lines, f"HALF_A_SWITCH ns={half}"] for lines, half in zip(boots_of("example", [rows] * 3),
+                                                                                    (40.1, 55.1, 50.1))])
+    check("work and halting, and half a switch", status == 0 and "halting were 90 (70 to 100) % of the time" in text
+          and "Half a switch, ns: 50.1 (40.1 to 55.1)\n" in text, text)
+
+    # The longest and the shortest turn are in two boots. Nothing is said about those that sleep.
+    rows = [[f"ROW LOCK waits={waits} work=1000 | round={which} ns={ns * times} cut_off={cut} us=10000 turns=9"
+             for waits in ("loops", "sleeps") for which, (ns, cut) in enumerate(((1000, 2), (1500, 0), (1200, 3)), 1)]
+            for times in (1, 2)]
+    text, status = join(boots_of("example", rows))
+    check("turns where all only loop", status == 0 and "\n| LOCK waits=loops work=1000 | 3.00 | 2 (0 to 3) |\n\n" in text
+          and "| LOCK waits=sleeps work=1000 |" not in text, text)
     print(f"{sum(results)} of {len(results)} good")
     return not all(results)
 

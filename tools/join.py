@@ -2,7 +2,8 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 """Tables over the measurements of several boots of one kind, and which differences count.
 
-    tools/join.py [--least N] build/measure/measure-pairs-[0-9][0-9].log
+    tools/join.py [--least N] [--series N] build/measure/measure-pairs-[0-9][0-9].log
+    tools/join.py build/measure/measure-shares-[0-9][0-9].log --access build/measure/measure-pairs-[0-9][0-9].log
 
 tools/measure.py makes the logs and calls this.
 
@@ -14,6 +15,11 @@ Two ways are divided by each other in each round. The median of these is the rat
 boots is the ratio of the two. In each group of rows that are compared one is there under a second name that ends in
 _again. The pair counts if there are at least N boots, 10 if not said otherwise, if the ratio is on the same side of 1
 in all of them, and if it is further from 1 than that of the two names in any boot.
+
+With --series only the logs are taken whose line SERIES has that number.
+
+With --access the table of LIMIT also has the work that is calculated from the time of one access to the queue. That is
+GIVES_UP way=one_queue cpus=1, which is in the boots of measure-pairs only.
 
 The longest wait for a lock cannot be longer than its block. A > is in front of each number that would be another one
 with all those without an end that were nearly as long as their blocks, and nothing is divided by such a row.
@@ -37,6 +43,16 @@ ENOUGH_BOOTS = 10
 MOST_BETWEEN_SERIES = 1.05
 # In a reference block, in percent of the fastest CPU.
 SLOW = 90
+# One queue is the limit if it gets less than this part of what own queues get.
+LIMIT_BELOW = 0.9
+# The shortest work with which the accesses to one queue have room beside each other, in accesses. By chance it is that of
+# Dandamudi, docs/papers.md.
+CALCULATED_WORK = {"no": lambda cpus: cpus - 1, "yes": lambda cpus: 2 * cpus - 1}
+# A pass over the memory is far longer if it takes so many times that of a task that stayed.
+FAR_LONGER = 2
+# What is measured one by one and is short has two states about a quarter apart. This is between them.
+SLOWER_STATE = 1.15
+TWO_STATES = (("sender_ns", r"MESSAGE other=(?!halted_5000)"), ("first_ns", r"MOVES kib=32 .*how=stays"))
 # A wait of so much of its block would have been longer in a longer one.
 AS_LONG_AS_THE_BLOCK = 0.9
 SECOND_NAME = "_again"
@@ -58,6 +74,8 @@ COMPARED = {
 }
 # And these in one kind of boot only.
 COMPARED_TOO = {("measure-fewer", "LOCK"): ("way",)}
+# Of these it is only said how far the two names are apart.
+NAMES_TOO = {"GIVES_UP": ("cpu_least", "cpu_most")}
 # Counts from another moment than the others.
 NEVER_DIVIDED = {"MESSAGE other=off"}
 
@@ -70,6 +88,8 @@ CALCULATED = (
     ("WAKES", "halts_each", ("halts", "wakeups"), lambda halts, wakeups: halts / wakeups),
     ("UNEVEN", "of_best", ("took_ns", "best_ns"), lambda took, best: took / best),
     ("UNEVEN", "halted", ("halted_ns", "took_ns", "cpus"), lambda halted, took, cpus: 100 * halted / (took * cpus)),
+    ("UNEVEN", "known", ("best_ns", "halted_ns", "took_ns", "cpus"),
+     lambda best, halted, took, cpus: 100 * (cpus * best + halted) / (cpus * took)),
     ("SHARES", "spread", ("task_most", "task_least"), lambda most, least: most / least),
     ("SHARES", "together_part", ("together", "turns"), lambda together, turns: 100 * together / turns),
     ("LOCK", "wakeups_each", ("wakeups", "turns"), lambda wakeups, turns: wakeups / turns),
@@ -249,7 +269,7 @@ class Boots:
                 values = {field: text if field == "round" else number(text) for field, text in fields(values).items()}
                 if wrong := self.rows.setdefault(name, Row(name)).add(log, cpus, values):
                     self.wrong.append(wrong)
-            elif first in ("MEASURE", "MEASURE_END", "APART", "SERVER"):
+            elif first in ("MEASURE", "MEASURE_END", "APART", "SERVER", "HALF_A_SWITCH"):
                 self.lines[first][log] = fields(rest)
             elif first in ("COMMIT", "LEFT_OUT", "SERIES"):
                 self.lines[first][log] = rest.strip()
@@ -337,6 +357,9 @@ def print_boots(boots):
                                     else ", ".join(dict.fromkeys(values))))
     if apart := [number(text) for of in boots.lines["APART"].values() for text in of.values()]:
         print(f"Largest difference between two clocks, ns: {cell(apart)}")
+    if half := [float(of["ns"]) for of in boots.lines["HALF_A_SWITCH"].values()]:
+        print(f"Half a switch, ns: {cell(half)}")
+    print_step(boots)
     print(f"Rounds that were made again: {boots.again}")
     # These rows are in each round of each kind. Some of the others have a reference block with fewer CPUs.
     blocks = {}
@@ -351,14 +374,30 @@ def print_boots(boots):
         measured = sum(us[log] for log, _ in blocks)
         gaps, gaps_ns = (sum(values) for values in zip(*blocks.values()))
         print(f"Only computing: {gaps_ns / measured / 10:.2g} % of the time of the CPUs was missing, "
-              f"in {1000 * gaps / measured:.2g} gaps for each ms of a CPU")
+              f"in {1000 * gaps / measured:.2g} gaps for each ms of a CPU"
+              + (f", of {short(gaps_ns / gaps)} ns on average" if gaps else ""))
     print_slowest(boots)
+    if known := [values["known"] for row in boots.rows.values() if row.kind == "UNEVEN" and row.words["way"] != "fixed"
+                 for rounds in row.rounds.values() for values in rounds.values() if "known" in values]:
+        print(f"UNEVEN, all ways but fixed: work and halting were {cell(known)} % of the time of the CPUs in a round")
     ended = collections.Counter((row.kind, values["ended_by"]) for row in boots.rows.values()
                                 for rounds in row.rounds.values() for values in rounds.values() if "ended_by" in values)
     for (kind, by), count in sorted(ended.items()):
         print(f"{kind}: {count} blocks ended by {by}")
     print_orders(boots)
     print()
+
+
+def print_step(boots):
+    """By the values within a boot, as each boot measures the rate of the clock anew. Not each of them has two that are
+    only one step apart."""
+    looks = [boots.rows[name] for name in ("CONTROL what=empty", "CONTROL what=hundred") if name in boots.rows]
+    steps = []
+    for log in boots.logs:
+        values = sorted({values["ns"] for row in looks for values in row.rounds.get(log, {}).values() if "ns" in values})
+        steps += [after - before for before, after in itertools.pairwise(values)]
+    if steps:
+        print(f"Smallest difference between two looks at the clock in one boot, ns: {short(min(steps))}")
 
 
 def print_slowest(boots):
@@ -446,6 +485,146 @@ def print_tables(boots):
     return [name for name in sorted(boots.rows) if name not in shown]
 
 
+def read_access(boots, logs):
+    """Returns the time of one access. Both kinds of boots are of the same commit."""
+    others = Boots()
+    for log in logs:
+        others.read(log)
+    others.check()
+    boots.wrong += others.wrong
+    commits = [{text.split(" ")[0] for text in some.lines["COMMIT"].values()} for some in (boots, others)]
+    if commits[0] != commits[1]:
+        boots.wrong.append("the access is from another commit")
+    row = others.rows.get("GIVES_UP way=one_queue cpus=1")
+    if not row or row.broken:
+        boots.wrong.append("no access: GIVES_UP way=one_queue cpus=1 is missing or broken")
+        return None
+    print(f"An access to the queue, ns: {cell_of(row, 'ns')}, {len(others.logs)} other boots\n")
+    return row.median("ns")
+
+
+def print_limit(boots, access):
+    """Up to which work one queue gets less than own queues."""
+    rows = collections.defaultdict(dict)
+    for row in boots.rows.values():
+        if row.kind == "LIMIT" and row.words["way"] == "one_queue" and not row.broken:
+            own = boots.rows.get(row.name.replace("way=one_queue ", "way=taking "))
+            if own and not own.broken and row.words["cpus"] != "1":
+                rows[row.words["chance"], row.words["cpus"]][int(row.words["work"])] = ratios(row, own, "worked")
+    if not rows:
+        return
+    works = sorted(set().union(*rows.values()))
+    lines = []
+    for (chance, cpus), of_work in sorted(rows.items()):
+        below = [work for work, of_boots in of_work.items() if statistics.median(of_boots) < LIMIT_BELOW]
+        lines.append([chance, cpus, *(cell(of_work[work]) if work in of_work else "" for work in works),
+                      short(max(below)) if below else f"below {short(min(of_work))}",
+                      *([short(CALCULATED_WORK[chance](int(cpus)) * access)] if access else [])])
+    print("LIMIT: the part of the time that was work, one_queue / taking\n")
+    print_table(["chance", "cpus", *(f"work {short(work)}" for work in works),
+                 f"longest work with less than {LIMIT_BELOW}", *(["calculated"] if access else [])], lines)
+
+
+def print_far_longer(boots):
+    """In how many blocks a first pass was far longer than that of a task that stayed, by the median of the boot. In the
+    same round that one can be longer itself."""
+    rows = [row for row in boots.rows.values() if row.kind == "MOVES" and "kib" in row.words and not row.broken]
+    counts = collections.defaultdict(dict)
+    for kib in sorted({row.words["kib"] for row in rows}, key=int):
+        some = [row for row in rows if row.words["kib"] == kib]
+        stays = [row for row in some if row.first_name().endswith("how=stays")]
+        for row in some if stays else ():
+            counts[kib][" ".join(row.name.split(" ")[2:])] = [
+                [values[number] / statistics.median(values["first_ns"] for of in stays for which, values
+                                                    in of.rounds[log].items() if which != ALL_ROUNDS)
+                 for number in ("first_ns", "second_ns")]
+                for log, rounds in row.rounds.items() for which, values in rounds.items() if which != ALL_ROUNDS]
+    if not counts:
+        return
+
+    def count(some):
+        if not some:
+            return ""
+        longer = [second for first, second in some if first > FAR_LONGER]
+        return (f"{len(longer)} ({sum(second > FAR_LONGER for second in longer)}) of {len(some)}, "
+                f"at most {short(max(first for first, _ in some))}")
+
+    def not_longer(of):
+        some = [first for name, some in of.items() if name.endswith(("how=read", "how=written")) for first, _ in some]
+        return f"{sum(first <= FAR_LONGER for first in some)} of {len(some)}"
+
+    print(f"MOVES: blocks whose first pass took more than {FAR_LONGER} times that of a task that stayed, in brackets "
+          "those whose second pass did so too, and the longest first pass in such times\n")
+    names = sorted(set().union(*counts.values()), key=in_order)
+    print_table(["kib", *names, "read and read_back", "all others", "moved, and not longer"], [
+        [kib, *(count(of.get(name)) for name in names),
+         *(count([ratio for name, some in of.items() if ("how=read" in name) == is_read for ratio in some])
+           for is_read in (True, False)), not_longer(of)] for kib, of in counts.items()])
+
+
+def print_states(boots):
+    """In how many rounds a row was in the slower one of its two states, and whether a CPU was slow in their block."""
+    empty = boots.rows.get("CONTROL what=empty")
+    slow = {(log, which) for log, rounds in (empty.rounds.items() if empty else ()) for which, values in rounds.items()
+            if "speed_least" in values and 100 * values["speed_least"] < SLOW * values["speed"]}
+    lines = []
+    for number, pattern in TWO_STATES:
+        sums = [0, 0, 0]
+        for name, row in sorted(boots.rows.items()):
+            if not re.match(pattern, name) or row.broken or not row.has(number):
+                continue
+            rounds = {(log, which): values[number] for log, rounds in row.rounds.items()
+                      for which, values in rounds.items() if which != ALL_ROUNDS}
+            slower = {block for block, time in rounds.items() if time > SLOWER_STATE * min(rounds.values())}
+            others = [time for block, time in rounds.items() if block not in slower]
+            apart = statistics.median(rounds[block] for block in slower) / statistics.median(others) if slower else None
+            counts = [len(slower), len(rounds), len(slower & slow)]
+            sums = [one + more for one, more in zip(sums, counts)]
+            lines.append([name, number, f"{counts[0]} of {counts[1]}", f"{apart:.2f}" if apart else "", str(counts[2])])
+        if sums[1]:
+            lines.append([f"all {pattern.split(' ')[0]}", number, f"{sums[0]} of {sums[1]}", "", str(sums[2])])
+    if lines:
+        print(f"Rounds that took more than {SLOWER_STATE} times the shortest one of their row\n")
+        print_table(["row", "number", "rounds", "medians of both, divided", "of these with a slow CPU in the block before"],
+                    lines)
+
+
+def print_loops(boots):
+    """A holder that loses its CPU stops all others, and in a short block that comes only a few times."""
+    lines = []
+    for name, row in sorted(boots.rows.items(), key=lambda item: in_order(item[0])):
+        if row.kind == "LOCK" and row.words.get("waits") == "loops" and not row.broken and row.has("cut_off"):
+            values = [values for rounds in row.rounds.values() for values in rounds.values()]
+            times = [of["ns"] for of in values]
+            lines.append([name, f"{max(times) / min(times):.2f}", cell([of["cut_off"] for of in values])])
+    if lines:
+        print("Where all that wait only loop, over all rounds\n")
+        print_table(["row", "longest turn / shortest", "holder lost its CPU in a round, times"], lines)
+
+
+def print_names(boots):
+    """Two names of the same thing, also by the numbers by which nothing else is compared."""
+    lines = []
+    for name, row in sorted(boots.rows.items(), key=lambda item: in_order(item[0])):
+        first = boots.rows.get(row.first_name())
+        if not row.is_second_name() or not first or row.broken or first.broken:
+            continue
+        for number in (COMPARED.get(row.kind, ((), "ns"))[1], *NAMES_TOO.get(row.kind, ())):
+            if not row.has(number) or not first.has(number):
+                continue
+            both = [(first.rounds[log][which][number], values[number]) for log, rounds in row.rounds.items()
+                    for which, values in rounds.items() if which != ALL_ROUNDS]
+            cells = [cell_of(first, number), cell_of(row, number)]
+            has_no_ratio = any(not one or not other for one, other in both) or any("> " in text for text in cells)
+            lines.append([name, number, *cells,
+                          "" if has_no_ratio else f"{max(ratios(row, first, number), key=further):.3f}",
+                          "" if has_no_ratio else f"{sum(other > one for one, other in both)} of {len(both)}"])
+    if lines:
+        print("Two names of the same thing\n")
+        print_table(["row", "number", "first name", "second name", "second / first, furthest from 1 in a boot",
+                     "second is larger, rounds"], lines)
+
+
 def print_series(boots):
     """Whether the boots of an hour are like those of another one."""
     series = boots.lines["SERIES"]
@@ -497,7 +676,7 @@ def print_pairs(boots, least):
     for name, row in sorted(boots.rows.items(), key=lambda item: in_order(item[0])):
         for word in boots.compared(row):
             groups[word, row.group(word)].append(row)
-    lines, warnings, divided = [], [], 0
+    lines, warnings, divided, of_groups = [], [], 0, []
     for (word, group), rows in groups.items():
         time = COMPARED[group[0]][1]
         seconds = [row for row in rows if row.is_second_name()]
@@ -516,6 +695,7 @@ def print_pairs(boots, least):
         names = [(ratio, row) for row, first in zip(seconds, firsts) if first and not reason(first, row)
                  for ratio in ratios(row, first, time)]
         names, second = max(names, key=lambda of: further(of[0])) if names else (None, None)
+        of_groups.append(names)
         # Which one it is, if there are two.
         which = "".join(f", {text}" for text in second.words.values() if text.endswith(SECOND_NAME)
                         ) if second and len(seconds) > 1 else ""
@@ -543,6 +723,9 @@ def print_pairs(boots, least):
         return
     print("Pairs\n")
     print_table(["rows", "divided", "number", "ratio", "smallest", "largest", "above 1", "names", "result"], lines)
+    if known := [further(names) for names in of_groups if names is not None]:
+        print(f"Names, by group: {min(known):.3f} to {max(known):.3f} in {len(known)} groups, none in "
+              f"{len(of_groups) - len(known)}\n")
     count = len(boots.logs)
     print(f"{divided} pairs were looked at. With {count} boots a pair that does not differ is on the same side of 1 in "
           f"all of them in 1 of {2 ** (count - 1)}, which is {divided / 2 ** (count - 1):.2g} of these.\n")
@@ -552,18 +735,36 @@ def print_pairs(boots, least):
         print()
 
 
+def series_of(log):
+    with open(log, errors="replace") as file:
+        return next((line.split()[1] for line in file if re.match(r"SERIES \S", line)), None)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--least", type=int, default=ENOUGH_BOOTS, metavar="N")
+    parser.add_argument("--series", metavar="N")
+    parser.add_argument("--access", nargs="+", metavar="LOG", default=[])
     parser.add_argument("logs", nargs="+")
     arguments = parser.parse_args()
+    logs = [log for log in arguments.logs if arguments.series in (None, series_of(log))]
+    if not logs:
+        parser.error(f"no log of series {arguments.series}")
+    if arguments.series:
+        print(f"Series {arguments.series}, {len(logs)} of {len(arguments.logs)} logs")
     boots = Boots()
-    for log in arguments.logs:
+    for log in logs:
         boots.read(log)
     boots.check()
     print_boots(boots)
     boots.wrong += [f"in no table: {name}" for name in print_tables(boots)]
+    print_limit(boots, read_access(boots, [log for log in arguments.access if arguments.series in (None, series_of(log))])
+                if arguments.access else None)
+    print_far_longer(boots)
+    print_states(boots)
+    print_loops(boots)
     print_series(boots)
+    print_names(boots)
     print_pairs(boots, arguments.least)
     print("\n".join(boots.wrong) or "nothing failed, the same rows in every boot")
     return bool(boots.wrong)
