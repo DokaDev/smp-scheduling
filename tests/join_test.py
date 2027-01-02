@@ -180,7 +180,7 @@ def main():
         "Largest difference between two clocks, ns: 50 (40 to 60)",
         # 4 us of 8 times 2 ms, and 2 gaps in 16 ms of a CPU.
         "0.025 % of the time of the CPUs was missing, in 0.12 gaps for each ms of a CPU",
-        "the slowest CPU had 95 % of the mean speed",
+        "in 0 of 30 blocks the slowest CPU had less than 90 % of the speed of the fastest one (8 CPUs: 0 of 30). Smallest: 95 %",
         "more than 5 % apart: 3", "| GIVES_UP way=one_queue cpus=8 | ns | 100 | 110 |",
     )) and counting(text) == ["taking / one_queue"] and "counts, asked for" not in text, text)
 
@@ -293,6 +293,38 @@ def main():
         "MEASURE_END rows=16 failed=0"]] * 2)
     check("blocks that ended by messages", status == 0 and "| sleeps | 1 k * | 1 k * |" in text
           and "| loops | 1 k | 1 k |" in text and text.count("by the median: 2.7 ms") == 1, text)
+
+    # The reference block with all CPUs is that of CONTROL, and LIMIT has one more for each smaller number of them. Two
+    # rows with as many CPUs have the same one. With one CPU there is no other to be slower than.
+    empty = "ROW CONTROL what=empty | round={} ns=20 expected=20 speed=200 speed_least={}"
+    limit = "ROW LIMIT way={} cpus={} work=1000 chance=no | round={} ns=1100 work_ns=900000 us=1000 turns=900 speed={} " \
+            "speed_least={}"
+    rows = [empty.format(1, 200), empty.format(2, 179),
+            *(limit.format(way, *block) for way in ("one_queue", "taking") for block in (
+                (1, 1, 100, 100), (1, 2, 200, 200), (2, 1, 200, 158), (2, 2, 200, 180), (4, 1, 200, 196), (4, 2, 200, 160),
+                (8, 1, 200, 200), (8, 2, 200, 179)))]
+    text, status = join([["MEASURE kind=example cpus=8", *rows, f"MEASURE_END rows={len(rows)} failed=0"]] * 2)
+    check("blocks with a slow CPU", status == 0 and "in 6 of 12 blocks the slowest" in text
+          and "(2 CPUs: 2 of 4, 4 CPUs: 2 of 4, 8 CPUs: 2 of 4). Smallest: 79 %" in text, text)
+    rows = [empty.format(which, 170) for which in (1, 2, 3)]
+    text, status = join([["MEASURE kind=measure-fewer cpus=8", *rows, "MEASURE_END rows=3 failed=0"]] * 2)
+    check("one block for all rounds", status == 0 and "in 2 of 2 blocks the slowest" in text, text)
+
+    # What an access costs is the time of giving up with one CPU, and nothing is taken from LIMIT for it.
+    rows = [limit.format("one_queue", 1, 1, 200, 200),
+            *(f"ROW GIVES_UP way={way} cpus={cpus} | round=1 ns={ns}"
+              for way, cpus, ns in (("one_queue", 1, 34), ("one_queue", 8, 3940), ("taking", 1, 45), ("taking", 8, 62)))]
+    text, status = join([["MEASURE kind=example cpus=8", *rows, f"MEASURE_END rows={len(rows)} failed=0"]] * 2)
+    check("giving up with one CPU, and nothing beyond the work", status == 0 and "| way | cpus 1 | cpus 8 |" in text
+          and "| one_queue | 34 | 3.94 k |" in text and text.count("\nLIMIT") == 1 and "beyond" not in text, text)
+
+    rows = [f"ROW LOCK waits=sleeps handed={handed} way=taking tasks=32 work=10000 outside=40000 | round=1 ns=18000 "
+            f"waiting_ns=800000 task_least=90 task_most=110 cut_off=0 us=10000 turns=500 sent={sent} halts=510 wakeups=499"
+            for handed, sent in (("always", 490), ("free", 400))]
+    text, status = join([["MEASURE kind=example cpus=8", *rows, "MEASURE_END rows=2 failed=0"]] * 2)
+    check("messages for each turn, for each way to hand over the lock", status == 0 and all(
+        f"| sleeps | {handed} | taking | 32 | 40000 | 0.998 | {each} | 1.02 |" in text
+        for handed, each in (("always", "0.98"), ("free", "0.8"))) and "messages for each turn" in text, text)
     print(f"{sum(results)} of {len(results)} good")
     return not all(results)
 

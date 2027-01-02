@@ -35,6 +35,8 @@ import sys
 ENOUGH_BOOTS = 10
 # Two series of the same thing may be so far apart.
 MOST_BETWEEN_SERIES = 1.05
+# In a reference block, in percent of the fastest CPU.
+SLOW = 90
 # A wait of so much of its block would have been longer in a longer one.
 AS_LONG_AS_THE_BLOCK = 0.9
 SECOND_NAME = "_again"
@@ -64,8 +66,6 @@ NEVER_DIVIDED = {"MESSAGE other=off"}
 CALCULATED = (
     ("GIVES_UP", "elsewhere", ("moves", "turns"), lambda moves, turns: 100 * moves / turns),
     ("LIMIT", "worked", ("work_ns", "us", "cpus"), lambda work, us, cpus: 100 * work / (us * 1000 * cpus)),
-    ("LIMIT", "access_ns", ("work_ns", "us", "cpus", "turns"),
-     lambda work, us, cpus, turns: (us * 1000 * cpus - work) / turns),
     ("WAKES", "sent_each", ("sent", "wakeups"), lambda sent, wakeups: sent / wakeups),
     ("WAKES", "halts_each", ("halts", "wakeups"), lambda halts, wakeups: halts / wakeups),
     ("UNEVEN", "of_best", ("took_ns", "best_ns"), lambda took, best: took / best),
@@ -93,7 +93,6 @@ TABLES = (
                                        "cpu_least": "least share of a CPU", "cpu_most": "largest share"}),
     ("GIVES_UP_SINGLE", {}, None, {"ns": "single, median", "p99": "99 of 100"}),
     ("LIMIT", {}, "cpus", {"worked": ""}),
-    ("LIMIT", {"cpus": "1"}, None, {"access_ns": "a turn beyond its work"}),
     ("WAKES", {}, None, {"ns": "until it runs", "p90": "90 of 100", "waker_ns": "until the waker goes on",
                          "sent_each": "messages for each wakeup",
                          "halts_each": "halts for each wakeup"}),
@@ -340,14 +339,12 @@ def print_boots(boots):
         print(f"Largest difference between two clocks, ns: {cell(apart)}")
     print(f"Rounds that were made again: {boots.again}")
     # These rows are in each round of each kind. Some of the others have a reference block with fewer CPUs.
-    blocks, slowest = {}, {}
+    blocks = {}
     if row := boots.rows.get("CONTROL what=empty"):
         for log, rounds in row.rounds.items():
             for which, values in rounds.items():
                 if "gaps" in values:
                     blocks[log, which] = values["gaps"], values["gaps_ns"]
-                if "speed_least" in values:
-                    slowest[log, which] = 100 * values["speed_least"] / values["speed"]
     us = {log: float(of["reference_us"]) * float(of["cpus"])
           for log, of in boots.lines["MEASURE"].items() if "reference_us" in of}
     if blocks and us:
@@ -355,14 +352,44 @@ def print_boots(boots):
         gaps, gaps_ns = (sum(values) for values in zip(*blocks.values()))
         print(f"Only computing: {gaps_ns / measured / 10:.2g} % of the time of the CPUs was missing, "
               f"in {1000 * gaps / measured:.2g} gaps for each ms of a CPU")
-    if slowest:
-        print(f"Only computing: the slowest CPU had {cell(list(slowest.values()))} % of the mean speed")
+    print_slowest(boots)
     ended = collections.Counter((row.kind, values["ended_by"]) for row in boots.rows.values()
                                 for rounds in row.rounds.values() for values in rounds.values() if "ended_by" in values)
     for (kind, by), count in sorted(ended.items()):
         print(f"{kind}: {count} blocks ended by {by}")
     print_orders(boots)
     print()
+
+
+def print_slowest(boots):
+    """Of each reference block with more than one CPU, and for each number of CPUs in it."""
+    blocks = {}
+    for row in boots.rows.values():
+        for log, rounds in row.rounds.items():
+            boot = boots.lines["MEASURE"].get(log, {})
+            cpus = boot.get("cpus")
+            # LIMIT has one of its own if it is with fewer CPUs than there are. All its rows with so many share it.
+            if row.kind == "LIMIT":
+                cpus = row.words["cpus"]
+            elif row.name != "CONTROL what=empty":
+                continue
+            for which, values in rounds.items():
+                # All rounds of that kind have the one before the first round.
+                is_another = which == "1" or boot.get("kind") != "measure-fewer"
+                if "speed_least" in values and cpus not in (None, "1") and is_another:
+                    blocks[log, which, cpus] = 100 * values["speed_least"] / values["speed"]
+    if not blocks:
+        return
+    parts = collections.defaultdict(list)
+    for (_, _, cpus), part in sorted(blocks.items(), key=lambda item: int(item[0][2])):
+        parts[cpus].append(part)
+
+    def count(some):
+        return f"{sum(part < SLOW for part in some)} of {len(some)}"
+
+    print(f"Only computing: in {count(blocks.values())} blocks the slowest CPU had less than {SLOW} % of the speed of the "
+          f"fastest one ({', '.join(f'{cpus} CPUs: {count(some)}' for cpus, some in parts.items())}). "
+          f"Smallest: {short(min(blocks.values()))} %")
 
 
 def print_orders(boots):
