@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
-.PHONY: check check-library check-kernel test boot boot-emulated boot-kvm clean
+.PHONY: check check-library check-kernel test boot boot-emulated boot-kvm instructions clean
 
 # The tries of docs/plan.md once more with other ways of the library, and those with locks and counts.
 WAYS = stacks queues sleeping
@@ -37,10 +37,15 @@ boot: boot-emulated
 boot-emulated:
 	for run in "" $(WAYS); do for cpus in 1 2 3 4 8; do tools/boot.sh tcg $$cpus $$run || exit 1; done; done
 	for run in $(REPORTS) $(REPORTS_EMULATED); do tools/boot.sh tcg 8 $$run || exit 1; done
+	$(MAKE) instructions
 
 boot-kvm:
 	for run in "" $(WAYS); do for cpus in 1 2 3 4 8; do tools/boot.sh kvm $$cpus $$run || exit 1; done; done
 	for run in $(REPORTS); do tools/boot.sh kvm 8 $$run || exit 1; done
+
+# What a CPU runs for a switch and for a wakeup, and how much of it is locked. One boot, without KVM.
+instructions:
+	tools/instructions.py
 
 clean:
 	rm -rf build
