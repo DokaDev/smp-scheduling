@@ -49,6 +49,17 @@ A try ends when it has lost 3 or a few more.
 
 Without protection it was tried without KVM only, the four ways with both.
 
+**A turn that is over before its task runs.** A turn begins when a CPU picks the task. Then the CPU can still have to wait, for the lock of the queue or for the CPU that leaves the stack. 8 CPUs, turns of 50 µs, commit b51529d, 4 boots without KVM:
+
+| A task whose stack another CPU is still on | Timer set to a time that had passed | In a row, at most |
+|---|---|---|
+| is put back by that CPU | 3.6 % | 3 |
+| is passed over | 4.7 % | 3 |
+| is waited for | 7.3 % | 20 |
+| is behind the lock of the queue | 26.8 % | 13 |
+
+In the last two each CPU waits for one that came too late itself, up to 8 in a chain. One boot with KVM was ended by the kernel after 31 in a row; that it had this cause is a conclusion, as the chain never got so long without KVM. Since 6f417ea a CPU to which it happens twice in a row gives the task a whole turn from the moment in which it can run. In the same tries that left 2 to 4 in a row, and in all boots of that commit 6 at most without KVM and 12 with it (27 boots). Single ones stay: 20.8 % in the last way.
+
 **9 tasks that compute, 8 CPUs, 50 ms.** Equal parts would be 44.4 ms. One boot each, the first row from another one than the rest. In a second boot of each kind the smallest part was up to 1.6 ms away from this with KVM, and up to 7.3 ms without it:
 
 | | Least and most with KVM | without KVM | Moved, with KVM |
