@@ -14,7 +14,9 @@ use smp_scheduling::way::{
 
 use super::meeting::{Edge, Meeting};
 use super::{LIMIT_US, Tries, interrupts, moves_fit, registers, turn_if_needed, wakeups};
-use crate::tasks::{self, Begin, Sharing, TASKS, TakingHalf, ToHalted, Watched};
+use crate::tasks::{
+    self, Begin, EveningOutBy, Loops, OneQueueAgain, Sharing, TASKS, TakingHalf, ToHalted, Watched,
+};
 use crate::{apic, cpu, wake};
 
 /// The ways to keep two CPUs off one stack, with one queue.
@@ -27,6 +29,8 @@ pub fn with_one_queue(tries: &mut Tries) {
     unwatched::<PassedOver>(tries);
     unwatched::<WaitedFor>(tries);
     unwatched::<LockHeld>(tries);
+    in_a_loop::<Watched<Loops<OneQueue>>>(tries);
+    unwatched::<OneQueueAgain>(tries);
 }
 
 /// The ways with a queue for each CPU.
@@ -37,6 +41,11 @@ pub fn with_own_queues(tries: &mut Tries) {
     old_ones::<Watched<ToHalted>>(tries);
     old_ones::<Watched<EveningOut>>(tries);
     old_ones::<Watched<Both>>(tries);
+    for cpus in counts().filter(|cpus| *cpus > 1) {
+        shares::<Watched<EveningOutBy<5, 0>>>(tries, cpus);
+        shares::<Watched<EveningOutBy<4, 2>>>(tries, cpus);
+    }
+    in_a_loop::<Watched<Loops<Taking>>>(tries);
     unwatched::<Fixed>(tries);
     unwatched::<Taking>(tries);
     unwatched::<TakingHalf>(tries);
@@ -113,6 +122,15 @@ fn new_ones<W: Sharing>(tries: &mut Tries) {
     }
 }
 
+/// A CPU without a task looks for one in a loop and does not halt.
+fn in_a_loop<W: Sharing>(tries: &mut Tries) {
+    for cpus in counts() {
+        mixed::<W>(tries, cpus, cpus + 1);
+        mixed::<W>(tries, cpus, TASKS);
+        interrupts::until_a_time::<W>(tries, cpus, 1);
+    }
+}
+
 /// Here nothing stops a CPU that goes to a stack which another one has not left. So without KVM only, and see
 /// `Tries::may_run`.
 fn unwatched<W: Sharing>(tries: &mut Tries) {
@@ -154,6 +172,7 @@ fn mixed<W: Sharing>(tries: &mut Tries, cpus: usize, tasks: usize) {
     });
     let wrong = wrong.into_inner();
     let looks = || (0..cpus).map(tasks::looks_of);
+    let messages = apic::sent_count() - before;
     // One that comes so late may have left all turns to the others.
     let late = looks().position(|(came_after, _)| 2 * came_after >= ran.turns);
     print!(
@@ -166,7 +185,7 @@ fn mixed<W: Sharing>(tries: &mut Tries, cpus: usize, tasks: usize) {
         ran.moves,
         ran.cuts,
         ran.halts,
-        apic::sent_count() - before,
+        messages,
     );
     print!(" first_look_after_turns=");
     looks().for_each(|(came_after, _)| print!("{came_after},"));
@@ -179,7 +198,9 @@ fn mixed<W: Sharing>(tries: &mut Tries, cpus: usize, tasks: usize) {
     let in_time = looks().filter(|(came_after, _)| 2 * came_after < ran.turns);
     let nobody_to_share_with = in_time.count() < 2 && ran.moves == 0;
     let moves_fit = moves_fit::<W>(&ran, cpus, tasks) || nobody_to_share_with;
-    tries.ends(ran.ended == tasks && moves_fit && wrong == 0);
+    // Nobody calls a CPU that does not halt, except once to begin and once at the end.
+    let loops_fit = !W::LOOPS || ran.halts == 0 && messages <= 2 * (cpus as u64 - 1);
+    tries.ends(ran.ended == tasks && moves_fit && loops_fit && wrong == 0);
 }
 
 /// A task waits for the end of another one and then starts a new one with its number, on the same stack.
@@ -349,12 +370,18 @@ fn all_on_one<W: Sharing>(tries: &mut Tries, cpus: usize) {
 fn shares<W: Sharing>(tries: &mut Tries, cpus: usize) {
     const TURN_US: u64 = 500;
     const TURNS: u64 = 100;
+    /// So many times as long at most, if it has not compared often enough by then. With 7 CPUs on 3 real ones
+    /// 4 moves were the least that was seen.
+    const LONGER: u64 = 10;
 
     let tasks = cpus + 1;
+    // By taking alone one task moves at most once. A way that takes and compares has to do both, and the second
+    // move is one by comparing.
+    let does_both = W::Way::EVENS.is_some() && W::Way::TAKES.is_some();
     let begun = AtomicUsize::new(0);
     let end = AtomicU64::new(u64::MAX);
     let is_over = AtomicBool::new(false);
-    let halts = AtomicU64::new(0);
+    let [halts, latest_turn] = [const { AtomicU64::new(0) }; 2];
     let ran = tasks::on::<W>(cpus, tasks, "shares", LIMIT_US, TURN_US, &|_| {
         if begun.fetch_add(1, Relaxed) == 0 {
             end.store(cpu::now() + apic::from_us(TURN_US * TURNS), Relaxed);
@@ -367,28 +394,33 @@ fn shares<W: Sharing>(tries: &mut Tries, cpus: usize) {
             if is_over.load(Acquire) {
                 return;
             }
-            if cpu::now() >= end.load(Relaxed) {
+            let over_for = cpu::now().saturating_sub(end.load(Relaxed));
+            let too_few = || does_both && tasks::moves_so_far(tasks) < 2;
+            let goes_on = over_for < (LONGER - 1) * apic::from_us(TURN_US * TURNS) && too_few();
+            if over_for > 0 && !goes_on {
                 is_over.store(true, Release);
                 return;
             }
             halts.fetch_max(so_far, Relaxed);
+            latest_turn.fetch_max(tasks::turn_was_late().unwrap_or(0), Relaxed);
         }
     });
-    let halts = halts.into_inner();
+    let [halts, latest_turn] = [halts, latest_turn].map(AtomicU64::into_inner);
     let of = || (0..tasks).map(|task| apic::to_us(tasks::ran_of(task)));
     let [least, most] = [of().min(), of().max()].map(|us| us.unwrap_or(0));
     print!(
         "SHARES way={} cpus={cpus} tasks={tasks} ended={} least_us={least} most_us={most} \
-         turn_us={TURN_US} went_on={} moves={} halts_before_the_end={halts}",
+         turn_us={TURN_US} went_on={} moves={} halts_before_the_end={halts} turns={} began_together={} \
+         latest_turn_us={}",
         W::NAME,
         ran.ended,
         ran.went_on,
-        ran.moves
+        ran.moves,
+        ran.turns,
+        ran.together,
+        apic::to_us(latest_turn),
     );
     let may_halt = W::Way::EVENS.is_some() && W::Way::TAKES.is_none();
-    // By taking alone one task moves at most once. A way that takes and compares has to do both, and the second
-    // move is one by comparing.
-    let does_both = W::Way::EVENS.is_some() && W::Way::TAKES.is_some();
     let moves_enough = !does_both || ran.moves > 1;
     // The smallest part that was seen is 0.108, with 8 CPUs on 3 real ones.
     let fair = least >= most / 20 && least > 0;

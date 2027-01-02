@@ -189,7 +189,7 @@ pub fn ratio_off() -> u64 {
     let [clock, timer] = STEPS.each_ref().map(|steps| steps.load(Relaxed));
     let ((), [own_clock, own_timer], _) = while_counting(|| {
         let begin = cpu::now();
-        while cpu::now() - begin < from_us(1000) {
+        while cpu::now().saturating_sub(begin) < from_us(1000) {
             core::hint::spin_loop();
         }
     });
@@ -267,7 +267,7 @@ pub fn set_timer(time: u64) {
                  ago for {}. Its handler began {} us ago",
                 to_us(now - time),
                 tasks::who_asked_for(time),
-                to_us(now - own.timer_came.load(Relaxed))
+                to_us(now.saturating_sub(own.timer_came.load(Relaxed)))
             ),
         );
     }
@@ -315,7 +315,7 @@ pub fn timer_came(rip: u64) -> Option<(u64, u64)> {
     }
     let timers = own.timers.load(Relaxed) + 1;
     own.timers.store(timers, Relaxed);
-    if now - own.counted_since.load(Relaxed) > from_us(COUNTED_MS * 1000) {
+    if now.saturating_sub(own.counted_since.load(Relaxed)) > from_us(COUNTED_MS * 1000) {
         own.counted_since.store(now, Relaxed);
         own.timers_before.store(timers, Relaxed);
     }
@@ -373,19 +373,33 @@ extern "C" fn call(rip: u64) {
     received.store(received.load(Relaxed) + 1, Relaxed);
 }
 
-/// When the last message of the second vector came to this CPU, by its clock.
+/// The messages of the second vector that came to a CPU. `Cpu::received` has the calls in it too.
 #[repr(align(128))]
-struct Came(AtomicU64);
-static MESSAGE_CAME: [Came; MOST] = [const { Came(AtomicU64::new(0)) }; MOST];
+struct Messages {
+    came: AtomicU64,
+    /// When the last one did, by the clock of this CPU.
+    at: AtomicU64,
+}
+static MESSAGES: [Messages; MOST] = [const {
+    Messages {
+        came: AtomicU64::new(0),
+        at: AtomicU64::new(0),
+    }
+}; MOST];
 
 /// Of the second vector. It says when it came, and nothing else is asked with it. So the clock comes first, and the
 /// end of the interrupt last, which leaves the virtual machine.
 extern "C" fn message(rip: u64) {
     let now = cpu::now();
     let own = cpu::this();
-    add(&own.received, 1);
-    MESSAGE_CAME[own.number()].0.store(now, Release);
+    let messages = &MESSAGES[own.number()];
+    messages.at.store(now, Relaxed);
     tasks::interrupt_came(rip);
+    add(&own.received, 1);
+    // Who sees the number also sees when it came, and that the halt has ended.
+    messages
+        .came
+        .store(messages.came.load(Relaxed) + 1, Release);
     end_of_interrupt();
 }
 
@@ -407,16 +421,14 @@ pub fn do_messages_come() -> bool {
                 }
                 return;
             }
-            let before = other.received.load(Relaxed);
-            for _ in 0..ROUNDS {
-                let last = message_came_at(number);
+            let before = messages_came(number);
+            for round in 1..=ROUNDS {
                 send_message(number);
-                while message_came_at(number) == last {
+                while messages_came(number) < before + round {
                     core::hint::spin_loop();
                 }
             }
-            let its = other.received.load(Relaxed) - before;
-            received.fetch_add(its, Relaxed);
+            received.fetch_add(messages_came(number) - before, Relaxed);
             is_over.store(true, Release);
         });
     }
@@ -430,9 +442,14 @@ pub fn do_messages_come() -> bool {
     good
 }
 
-/// Who sees the time also sees the message in `received`.
+/// How many of the second vector.
+pub fn messages_came(cpu: usize) -> u64 {
+    MESSAGES[cpu].came.load(Acquire)
+}
+
+/// When the last one of these did, by its clock.
 pub fn message_came_at(cpu: usize) -> u64 {
-    MESSAGE_CAME[cpu].0.load(Acquire)
+    MESSAGES[cpu].at.load(Acquire)
 }
 
 /// Of a counter that only this CPU writes.

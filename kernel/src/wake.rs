@@ -238,7 +238,7 @@ pub fn all(info: &BootInfo) -> Woken {
             seen = counts;
             last = now;
         }
-        if now - last > quiet {
+        if now.saturating_sub(last) > quiet {
             break;
         }
         core::hint::spin_loop();
@@ -246,7 +246,7 @@ pub fn all(info: &BootInfo) -> Woken {
     Woken {
         arrived: seen[0] as usize,
         numbered: seen[1] as usize - 1,
-        last_us: apic::to_us(last_there - begin),
+        last_us: apic::to_us(last_there.saturating_sub(begin)),
     }
 }
 
@@ -313,7 +313,7 @@ unsafe fn prepare(low: u64) -> &'static Start {
 fn wait_us(microseconds: u64) {
     let begin = cpu::now();
     let steps = apic::from_us(microseconds);
-    while cpu::now() - begin < steps {
+    while cpu::now().saturating_sub(begin) < steps {
         core::hint::spin_loop();
     }
 }

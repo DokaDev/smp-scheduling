@@ -25,8 +25,9 @@ use core::arch::{asm, naked_asm};
 
 use boot_info::BootInfo;
 use report::Limit;
-use smp_scheduling::way::OneQueue;
+use smp_scheduling::way::{OneQueue, WaitedForInTwoSteps};
 use stacks::{STACKS, STRIDE};
+use tasks::{Sharing, Watched};
 
 /// Leaves the stack of the loader, which has no guard page. BootInfo stays in `rdi`.
 #[unsafe(naked)]
@@ -153,7 +154,7 @@ fn on_purpose(info: &BootInfo) {
         assert!(wake::there() > 1, "a run for two CPUs or more");
         let stack = stacks::Stack::Task(OVERFLOWS);
         report::expect(exceptions::DOUBLE_FAULT, stack.guard(), 1);
-        with_tasks("task_overflow", &|task| {
+        with_tasks::<OneQueue>("task_overflow", &|task| {
             let began_on = cpu::this().number();
             loop {
                 tasks::give_up::<OneQueue>();
@@ -168,13 +169,29 @@ fn on_purpose(info: &BootInfo) {
     if cfg!(feature = "task-too-long") {
         // No CPU is back, and each has a timer that says so.
         report::expect(report::TOO_LONG, 0..1, 1);
-        with_tasks("task_too_long", &|task| match task {
+        with_tasks::<OneQueue>("task_too_long", &|task| match task {
             3 => loop {
                 core::hint::spin_loop();
             },
             5 => tasks::sleep::<OneQueue>(),
             _ => tasks::give_up::<OneQueue>(),
         });
+    }
+    if cfg!(feature = "circle") {
+        // Each of two CPUs has taken the task that the other one still has to leave. Both wait with interrupts
+        // off, so only a third one can say that.
+        assert!(wake::there() > 2, "a run for three CPUs or more");
+        report::expect(report::TOO_LONG, 0..1, 1);
+        tasks::on::<WaitedForInTwoSteps>(
+            wake::there(),
+            2,
+            "circle",
+            500_000,
+            tasks::NO_END,
+            &|_| loop {
+                tasks::give_up::<WaitedForInTwoSteps>();
+            },
+        );
     }
     if cfg!(feature = "timer-too-late") {
         assert!(cpu::is_emulated(), "a run without KVM");
@@ -211,11 +228,11 @@ fn on_purpose(info: &BootInfo) {
     }
     if cfg!(feature = "all-wait") {
         report::expect(report::ALL_WAIT, 2..3, 1);
-        with_tasks("all_wait", &|task| {
+        with_tasks::<Watched<OneQueue>>("all_wait", &|task| {
             // Each of the two waits before it does what the other one waits for.
             if let 3 | 5 = task {
-                tasks::sleep::<OneQueue>();
-                tasks::wake::<OneQueue>(8 - task);
+                tasks::sleep::<Watched<OneQueue>>();
+                tasks::wake::<Watched<OneQueue>>(8 - task);
             }
         });
     }
@@ -228,8 +245,8 @@ extern "C" fn set_too_late(rip: u64) {
     }
 }
 
-fn with_tasks(name: &'static str, work: &(dyn Fn(usize) + Sync)) {
-    tasks::on::<OneQueue>(
+fn with_tasks<W: Sharing>(name: &'static str, work: &(dyn Fn(usize) + Sync)) {
+    tasks::on::<W>(
         wake::there(),
         tasks::TASKS,
         name,

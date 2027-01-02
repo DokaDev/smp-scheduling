@@ -7,6 +7,7 @@
 #     stacks          the same tries and some more with the other ways to keep two CPUs off one stack
 #     queues          the same with a queue for each CPU
 #     sleeping        the tries with locks and counts for which a task sleeps
+#     paths           prints which instructions a switch and a wakeup run, for tools/instructions.py
 #     page-fault      the last CPU ends in the report of a page fault
 #     overflow        the stack of the last CPU runs over its end: a double fault, and the report names the stack
 #     reports         all CPUs have a page fault at the same moment, and every report that has begun comes out whole
@@ -14,6 +15,7 @@
 #     task-overflow   a task runs over the end of its stack, on another CPU than the one it began on
 #     task-too-long   one task loops and one sleeps for good: the report says where both are
 #     all-wait        two tasks wait for each other. That is seen when the last CPU halts, not at the end of the time
+#     circle          two CPUs wait for each other with interrupts off, and a third one says so. From 3 CPUs on
 # Without KVM only, as what they do is a mistake. Each ends in a report of the limit for it:
 #     timer-too-late  a handler sets the timer to a time that has passed, again and again
 #     timer-too-often the handler of the timer is called again at once, all the time

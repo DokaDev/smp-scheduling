@@ -10,8 +10,9 @@ use smp_scheduling::way::OneQueue;
 
 use super::meeting::{ENOUGH, Edge, MOST_ROUNDS, NO_ANSWER_US, work};
 use super::{LIMIT_US, Tries, counts, turn_if_needed};
+use crate::cpu::InterruptsOff;
 use crate::tasks::{self, Begin, HaltsTooLate, NO_END, Sharing, TASKS, Watched};
-use crate::{apic, cpu};
+use crate::{apic, cpu, wake};
 
 /// Of some sleeps of `LONG_US` and more the one that is the least late is not later than this. Of 766 tries in
 /// right kernels it was 180 us in one and 118 at most in the others. A timer that takes twice the time is late
@@ -33,6 +34,9 @@ pub fn all(tries: &mut Tries) {
         if cpus > 1 {
             timer_calls::<Watched<OneQueue>>(tries, cpus);
         }
+    }
+    if wake::there() > 1 {
+        messages_without_work::<Watched<OneQueue>>(tries, wake::there());
     }
     before_the_halt::<OneQueue>(tries, "with_the_halt", false);
     before_the_halt::<HaltsTooLate>(tries, "before_the_halt", true);
@@ -105,6 +109,64 @@ pub fn woken_by_interrupts<W: Sharing>(tries: &mut Tries, cpus: usize, tasks: us
     tries.ends(all_ended && often_enough && wrong == 0);
 }
 
+/// A message that nothing is asked with, as in the measurements. It ends the halt of a CPU that has no work, and
+/// that one halts again.
+fn messages_without_work<W: Sharing>(tries: &mut Tries, cpus: usize) {
+    /// To each other CPU.
+    const ROUNDS: u64 = 10;
+    /// Every second one comes when the CPU has halted for a while, the others as soon as it says that it does.
+    const HALTED_FOR_US: u64 = 20;
+
+    let [came, ended_a_halt, later_by_its_clock] = [const { AtomicU64::new(0) }; 3];
+    let ran = tasks::on::<W>(cpus, 1, "messages_without_work", LIMIT_US, NO_END, &|_| {
+        // It never sleeps and its turn has no end, so it stays here.
+        let own = cpu::this().number();
+        for other in (0..cpus).filter(|other| *other != own) {
+            let halts_since = || {
+                loop {
+                    if let Some(began) = tasks::halts_since(other) {
+                        return began;
+                    }
+                    core::hint::spin_loop();
+                }
+            };
+            let before = apic::messages_came(other);
+            let mut began = halts_since();
+            for round in 1..=ROUNDS {
+                let end = cpu::now() + round % 2 * apic::from_us(HALTED_FOR_US);
+                while cpu::now() < end {
+                    core::hint::spin_loop();
+                }
+                {
+                    let _off = InterruptsOff::new();
+                    apic::send_message(other);
+                }
+                while apic::messages_came(other) < before + round {
+                    core::hint::spin_loop();
+                }
+                // The end of the halt was noted before the message was counted, so this is another halt.
+                let next = halts_since();
+                ended_a_halt.fetch_add(u64::from(next != began), Relaxed);
+                let is_later = next > apic::message_came_at(other);
+                later_by_its_clock.fetch_add(u64::from(is_later), Relaxed);
+                began = next;
+            }
+            came.fetch_add(apic::messages_came(other) - before, Relaxed);
+        }
+    });
+    let [came, ended_a_halt, later_by_its_clock] =
+        [came, ended_a_halt, later_by_its_clock].map(AtomicU64::into_inner);
+    let sent = ROUNDS * (cpus as u64 - 1);
+    print!(
+        "MESSAGES_WITHOUT_WORK way={} cpus={cpus} ended={} sent={sent} came={came} ended_a_halt={ended_a_halt} \
+         halted_again_later_by_its_clock={later_by_its_clock} halts={}",
+        W::NAME,
+        ran.ended,
+        ran.halts
+    );
+    tries.ends(ran.ended == 1 && came == sent && ended_a_halt == sent);
+}
+
 /// How late the latest was says something about the machine underneath, and is only printed. But that one
 /// does not make all of them late. Too early is only what the same clock says that gave the time. With KVM it
 /// can have been ahead of the others, and a task that wakes on another CPU finds an earlier time there.
@@ -150,6 +212,8 @@ pub fn until_a_time<W: Sharing>(tries: &mut Tries, cpus: usize, tasks: usize) {
         let now = cpu::now();
         elapsed.store(now - begin, Relaxed);
         halted.store((0..cpus).map(tasks::halted).sum(), Relaxed);
+        // Once more: `halted` has looked at the clock too, and this CPU can have been away before that.
+        let now = cpu::now();
         let came = (0..cpus).map(|cpu| now.saturating_sub(tasks::came(cpu)));
         there.store(came.sum(), Relaxed);
     });
@@ -177,7 +241,11 @@ pub fn until_a_time<W: Sharing>(tries: &mut Tries, cpus: usize, tasks: usize) {
     if tasks == 1 {
         // Its CPU halts while it sleeps, and all others all the time.
         let expected = (cpus as u64 - 1) * elapsed + asked;
-        halted_fits = (expected / 2..there + apic::from_us(1000)).contains(&halted);
+        halted_fits = if W::LOOPS {
+            halted == 0
+        } else {
+            (expected / 2..there + apic::from_us(1000)).contains(&halted)
+        };
         print!(
             " asked_us={} elapsed_us={} all_halted_us={}",
             apic::to_us(asked),
@@ -311,7 +379,7 @@ fn before_the_halt<W: Sharing>(tries: &mut Tries, interrupts_on: &str, lies_expe
         if asleep.swap(false, Relaxed) {
             let now = cpu::now();
             woken_at.store(now, Relaxed);
-            let after = now - due.load(Relaxed);
+            let after = now.saturating_sub(due.load(Relaxed));
             too_late.fetch_add(after, Relaxed);
             latest.fetch_max(after, Relaxed);
             least.fetch_min(after, Relaxed);
@@ -335,7 +403,7 @@ fn before_the_halt<W: Sharing>(tries: &mut Tries, interrupts_on: &str, lies_expe
                 let waited = latest_interrupt.saturating_sub(woken_at.load(Relaxed));
                 if waited > apic::from_us(NO_ANSWER_US) {
                     lay.fetch_add(1, Relaxed);
-                } else if cpu::now() - begin > apic::from_us(NO_ANSWER_US) {
+                } else if cpu::now().saturating_sub(begin) > apic::from_us(NO_ANSWER_US) {
                     late.fetch_add(1, Relaxed);
                 }
                 rounds.fetch_add(1, Relaxed);

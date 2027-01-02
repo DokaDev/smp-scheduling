@@ -3,6 +3,7 @@
 
 mod interrupts;
 mod meeting;
+mod paths;
 mod registers;
 mod sleeping;
 mod steps;
@@ -67,7 +68,7 @@ impl Tries {
         print!(" lost_calls={lost}");
         as_expected &= lost == 0;
         let now = cpu::now();
-        let ms = apic::to_us(now - self.ended) / 1000;
+        let ms = apic::to_us(now.saturating_sub(self.ended)) / 1000;
         as_expected &= ms <= MOST_MS || core::mem::take(&mut self.may_last);
         self.may_last = false;
         self.made += 1;
@@ -106,24 +107,24 @@ fn moves_fit<W: Sharing>(ran: &Ran, cpus: usize, tasks: usize) -> bool {
 /// a try changes the numbers here. 0: nobody has looked at a boot with so many CPUs.
 fn should_be() -> u64 {
     let of = match (wake::there(), RUN) {
-        (1, "stacks") => [35, 29],
-        (2, "stacks") => [111, 99],
-        (3, "stacks") => [178, 160],
-        (4 | 8, "stacks") => [236, 212],
-        (1, "queues") => [66, 54],
-        (2, "queues") => [181, 157],
-        (3, "queues") => [289, 253],
-        (4 | 8, "queues") => [389, 341],
+        (1, "stacks") => [40, 32],
+        (2, "stacks") => [121, 105],
+        (3, "stacks") => [193, 169],
+        (4 | 8, "stacks") => [256, 224],
+        (1, "queues") => [69, 57],
+        (2, "queues") => [189, 165],
+        (3, "queues") => [302, 266],
+        (4 | 8, "queues") => [407, 359],
         (1, "sleeping") => [14, 14],
-        (2, "sleeping") => [41, 41],
-        (3, "sleeping") => [61, 61],
-        (4, "sleeping") => [81, 81],
-        (8, "sleeping") => [101, 101],
+        (2, "sleeping") => [42, 42],
+        (3, "sleeping") => [67, 67],
+        (4, "sleeping") => [88, 88],
+        (8, "sleeping") => [109, 109],
         (1, _) => [16, 16],
-        (2, _) => [57, 53],
-        (3, _) => [90, 84],
-        (4, _) => [123, 115],
-        (8, _) => [156, 146],
+        (2, _) => [58, 54],
+        (3, _) => [91, 85],
+        (4, _) => [124, 116],
+        (8, _) => [157, 147],
         _ => [0, 0],
     };
     of[usize::from(!cpu::is_emulated())]
@@ -141,6 +142,11 @@ const RUN: &str = if cfg!(feature = "stacks") {
 
 /// Those of this run. All at once would be more messages than a CPU may send with KVM.
 pub fn all() -> bool {
+    if cfg!(feature = "paths") {
+        // No try. What should come out is in tools/instructions.py.
+        paths::print();
+        return true;
+    }
     let mut tries = Tries {
         made: 0,
         as_expected: 0,

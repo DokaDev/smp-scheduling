@@ -181,7 +181,7 @@ fn looks_and_notes(tries: &mut Tries, how: Waits) {
 }
 
 type OneWatched = Watched<OneQueue>;
-type FreeForAnybody = Lock<{ handed::NEVER }>;
+type FreeForAnybody = Lock<OneWatched, { handed::NEVER }>;
 
 /// The stretch: a task takes a lock that the other one has, and sleeps until it is given back.
 fn takes_a_lock(tries: &mut Tries) {
@@ -301,7 +301,7 @@ fn two_wake(tries: &mut Tries) {
             }
             let begin = cpu::now();
             while slept.load(Acquire) < 2 * place {
-                if cpu::now() - begin > apic::from_us(50_000)
+                if cpu::now().saturating_sub(begin) > apic::from_us(50_000)
                     && (0..3).any(tasks::halts_uncalled)
                     // This CPU can have been away since it looked for that, and after it they halt again.
                     && slept.load(Acquire) < 2 * place
@@ -314,7 +314,9 @@ fn two_wake(tries: &mut Tries) {
             }
             // Time to come back once more, and to halt.
             let halts = tasks::halt_count();
-            while cpu::now() - begin < apic::from_us(20) && tasks::halt_count() == halts {
+            while cpu::now().saturating_sub(begin) < apic::from_us(20)
+                && tasks::halt_count() == halts
+            {
                 core::hint::spin_loop();
             }
             if slept.load(Acquire) > 2 * place {
@@ -523,7 +525,7 @@ fn stop_everywhere<W: Sharing>(
         let begin = cpu::now();
         let [mut is_late, mut is_lost] = [false; 2];
         while !is_back() {
-            if !is_lost && cpu::now() - begin > limit {
+            if !is_lost && cpu::now().saturating_sub(begin) > limit {
                 // The last look is for a CPU that was away since the one before, and the other one is back.
                 if !tasks::runs(other) && (0..cpus).any(tasks::halts_uncalled) && !is_back() {
                     is_lost = true;
@@ -537,7 +539,7 @@ fn stop_everywhere<W: Sharing>(
         }
         if is_late && !is_lost {
             late.fetch_add(1, Relaxed);
-            let time = cpu::now() - begin;
+            let time = cpu::now().saturating_sub(begin);
             if time > latest.fetch_max(time, Relaxed) {
                 late_cpu.store(tasks::cpu_of(other) as u64, Relaxed);
             }
@@ -719,7 +721,7 @@ fn let_other_begin(place: u64) {
     let [met, halts] = [tasks::met_count(), tasks::halt_count()];
     let begin = cpu::now();
     BEGIN.store(place, Release);
-    while cpu::now() - begin < apic::from_us(LIMIT_US) {
+    while cpu::now().saturating_sub(begin) < apic::from_us(LIMIT_US) {
         let meets = tasks::met_count() != met;
         if meets {
             WRONG_AT.store(place, Relaxed);

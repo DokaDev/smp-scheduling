@@ -161,7 +161,7 @@ pub fn waker_goes_on<W: Sharing>(
             // Whatever comes out of the last one.
             let is_enough = !lies_expected
                 && round >= LEAST_ROUNDS
-                && cpu::now() - first_round > apic::from_us(ENOUGH_US)
+                && cpu::now().saturating_sub(first_round) > apic::from_us(ENOUGH_US)
                 && [so_far, so_far + 1]
                     .iter()
                     .all(|needed| on_both_sides(round, *needed));
@@ -183,7 +183,8 @@ pub fn waker_goes_on<W: Sharing>(
             while !all_answered(round) {
                 looks += 1;
                 run::looked(round, looks);
-                if !has_called_all && cpu::now() - begin > apic::from_us(NO_ANSWER_US) {
+                if !has_called_all && cpu::now().saturating_sub(begin) > apic::from_us(NO_ANSWER_US)
+                {
                     // And still no answer: this CPU can have been away since it looked for that.
                     if (0..cpus).any(tasks::halts_uncalled) && !all_answered(round) {
                         has_called_all = true;
@@ -197,7 +198,7 @@ pub fn waker_goes_on<W: Sharing>(
                 tasks::gets_on();
                 core::hint::spin_loop();
             }
-            let time = cpu::now() - begin;
+            let time = cpu::now().saturating_sub(begin);
             if time > latest.load(Relaxed) {
                 latest.store(time, Relaxed);
                 steps[0].store(tasks::longest_step(), Relaxed);
@@ -314,7 +315,7 @@ pub fn gives_up<W: Sharing>(tries: &mut Tries, ends: bool) {
             tasks::wake::<W>(THIRD);
             let mut is_late = false;
             while third.load(Acquire) < round {
-                if !is_late && cpu::now() - begin > apic::from_us(NO_ANSWER_US) {
+                if !is_late && cpu::now().saturating_sub(begin) > apic::from_us(NO_ANSWER_US) {
                     // And still no answer, as in `waker_goes_on`: after it that CPU halts again.
                     if tasks::halts_uncalled(other) && third.load(Acquire) < round {
                         lay.fetch_add(1, Relaxed);
@@ -325,7 +326,7 @@ pub fn gives_up<W: Sharing>(tries: &mut Tries, ends: bool) {
                 }
                 core::hint::spin_loop();
             }
-            latest.fetch_max(cpu::now() - begin, Relaxed);
+            latest.fetch_max(cpu::now().saturating_sub(begin), Relaxed);
             rounds.fetch_add(1, Relaxed);
             over.store(round, Release);
             // The second one sleeps now, and its CPU takes what has lain there.
@@ -480,7 +481,7 @@ fn looks_and_notes(tries: &mut Tries, cpus: usize, pairs: usize, waits: Waits) {
             let [mut is_late, mut is_lost] = [false; 2];
             let has_answered = || pair.answered.load(Acquire) >= 2 * round;
             while !has_answered() {
-                if !is_lost && cpu::now() - begin > apic::from_us(NO_ANSWER_US) {
+                if !is_lost && cpu::now().saturating_sub(begin) > apic::from_us(NO_ANSWER_US) {
                     // And still no answer, as in `waker_goes_on`: after the last round its CPU halts.
                     let halts = || tasks::halts_uncalled(tasks::cpu_of(waiting));
                     if nobody_called && halts() && !has_answered() {

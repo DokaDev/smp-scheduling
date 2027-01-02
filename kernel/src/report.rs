@@ -123,7 +123,9 @@ pub fn end_counted(write: impl FnOnce(&mut Text) -> fmt::Result) -> ! {
         let begin = cpu::now();
         // Without KVM a CPU that is not running takes a while.
         let limit = apic::from_us(500_000);
-        while cpu::now() - begin < limit && !others.clone().all(|cpu| cpu.stopped.load(Acquire)) {
+        while cpu::now().saturating_sub(begin) < limit
+            && !others.clone().all(|cpu| cpu.stopped.load(Acquire))
+        {
             core::hint::spin_loop();
         }
     }
