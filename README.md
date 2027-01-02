@@ -61,13 +61,13 @@ Without protection it was tried without KVM only, the four ways with both.
 
 Taking alone does not make the parts equal if all tasks compute until the end: no CPU runs out of work before that, so one task at most is taken, and two share one CPU nearly all the time. Tasks that sleep or end earlier were not looked at here.
 
-**A lock that lets tasks sleep.** Tasks add to a number that is read and written in two steps, and 1 of 32 additions sleeps or loses its CPU on purpose between the two. Behind the lock none was lost, without it 2,531 to 2,972 of about 3,190. With 32 tasks, of which as many as there are CPUs only work, on 1 to 8 CPUs:
+**A lock that lets tasks sleep.** Tasks add to a number that is read and written in two steps, and 1 of 32 additions sleeps or loses its CPU on purpose between the two. With 32 tasks, of which as many as there are CPUs only work, on 1 to 8 CPUs, commit b51529d, 5 boots without KVM and 5 with it. Behind the lock none was lost, without it 2,581 to 3,040 of about 3,190:
 
-| Given back | Sleeps for one turn, mean | at most | Turns of others meanwhile, at most |
+| Given back | Sleeps for one turn, mean | at most | Turns of others while one waits, at most |
 |---|---|---|---|
-| handed to the next one | 0.99 to 1.00 | 1 | 53 |
-| free, but handed over to one that was woken in vain | 0.69 to 0.98 | 2 | 161 |
-| free for anybody | 0.41 to 0.91 | 100 | 3,071 |
+| handed to the next one | 0.99 to 1.00 | 1 | 30 |
+| free, but handed over to one that was woken in vain | 0.69 to 0.97 | 2 | 173 |
+| free for anybody | 0.43 to 0.87 | 104 | 3,069 |
 
 Looking in a loop first and sleeping after 200 µs, while the holder of the lock sleeps: whoever can see that the holder does not run looks once and sleeps, otherwise it looks 970 to 1,020 times without KVM and 5,800 to 8,000 times with it.
 
