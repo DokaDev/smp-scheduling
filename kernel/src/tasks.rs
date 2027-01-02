@@ -164,6 +164,12 @@ impl Way for ShowsRunning {
 /// One queue once more. What is measured with both names has to come out the same.
 pub struct OneQueueAgain;
 
+/// Likewise, with own queues.
+pub struct TakingAgain;
+
+/// The same way without what `Watched` looks at, and only how long each task runs is counted.
+pub struct Timed<W>(PhantomData<W>);
+
 /// Like `EveningOut`, with other numbers of turns between two looks.
 pub struct EveningOutBy<const EVERY: usize, const AROUND: usize>;
 
@@ -182,11 +188,39 @@ pub struct Loops<W>(PhantomData<W>);
 sharing! {
     QueueLockAgain;
     OneQueueAgain => OneQueue: "one_queue_again" {}
+    TakingAgain => Taking: "taking_again" {}
+    Timed<OneQueueAgain> => OneQueue: "one_queue_again" {
+        const COUNTS_TIMES: bool = true;
+    }
 }
 
 sharing! {
     QueueLock;
     OneQueue => OneQueue: "one_queue" {}
+    Timed<OneQueue> => OneQueue: "one_queue" {
+        const COUNTS_TIMES: bool = true;
+    }
+    Timed<Fixed> => Fixed: "fixed" {
+        const COUNTS_TIMES: bool = true;
+    }
+    Timed<Taking> => Taking: "taking" {
+        const COUNTS_TIMES: bool = true;
+    }
+    Timed<EveningOut> => EveningOut: "evening_out" {
+        const COUNTS_TIMES: bool = true;
+    }
+    Timed<EveningOutBy<5, 0>> => EveningOutBy<5, 0>: "evening_out_every_5" {
+        const COUNTS_TIMES: bool = true;
+    }
+    Timed<EveningOutBy<4, 2>> => EveningOutBy<4, 2>: "evening_out_every_2_to_6" {
+        const COUNTS_TIMES: bool = true;
+    }
+    Loops<OneQueue> => OneQueue: "one_queue_in_a_loop" {
+        const LOOPS: bool = true;
+    }
+    Loops<Taking> => Taking: "taking_in_a_loop" {
+        const LOOPS: bool = true;
+    }
     Watched<Loops<OneQueue>> => OneQueue: "one_queue_in_a_loop" {
         const IS_WATCHED: bool = true;
         const LOOPS: bool = true;
@@ -290,6 +324,7 @@ pub struct Own {
     went_on: AtomicU64,
     /// When it looked for its first task, after all CPUs that take part had come.
     came: AtomicU64,
+    went: AtomicU64,
     /// How many turns of all tasks had begun by then.
     came_after: AtomicU64,
     /// When it looked for a task last, and the longest time between two looks.
@@ -338,6 +373,7 @@ impl Own {
             halt_ended: AtomicU64::new(0),
             went_on: AtomicU64::new(0),
             came: AtomicU64::new(0),
+            went: AtomicU64::new(0),
             came_after: AtomicU64::new(0),
             asked: AtomicU64::new(0),
             longest_unasked: AtomicU64::new(0),
@@ -552,6 +588,11 @@ fn all_cpus(of: fn(&Own) -> &AtomicU64) -> u64 {
 /// How often a CPU wanted to go to a stack that another one had not left, since `on`. See `Watched`.
 pub fn met_count() -> u64 {
     all_cpus(|own| &own.watched.met)
+}
+
+/// When this CPU had nothing to do any more in the last run, because all tasks had ended.
+pub fn went(cpu: usize) -> u64 {
+    CPUS[cpu].tasks.went.load(Relaxed)
 }
 
 /// When this CPU looked for its first task in the last run. All begin when the last one has come.
@@ -816,6 +857,7 @@ fn until_all_ended<W: Sharing>() {
             own.waits(Wait::Nothing, 0);
         }
     }
+    own.tasks.went.store(cpu::now(), Relaxed);
     next_interrupt.store(u64::MAX, Relaxed);
     cpu::interrupts_on();
 }
@@ -1065,6 +1107,20 @@ fn count_times(cpu: &Cpu, from: usize, to: usize, now: u64) {
     if others.any(|other| apart(other) < apic::from_us(TOGETHER_US)) {
         add_one(&own.together);
     }
+}
+
+/// When the turn of the running task has begun.
+pub fn turn_began() -> u64 {
+    let _off = InterruptsOff::new();
+    cpu::this().tasks.began.load(Relaxed)
+}
+
+/// How long this CPU has halted the last time.
+pub fn last_halt() -> u64 {
+    let _off = InterruptsOff::new();
+    let own = &cpu::this().tasks;
+    let began = own.halt_began.load(Relaxed);
+    own.halt_ended.load(Relaxed).saturating_sub(began)
 }
 
 /// How long after the end of the turn before the running task has got its own one. `None` if nothing ran on this CPU
@@ -1493,6 +1549,16 @@ pub fn ran_of(task: usize) -> u64 {
 pub fn moves_so_far(tasks: usize) -> u64 {
     let moves = |task: &Task| task.moves.load(Relaxed);
     OF_TASKS[..tasks].iter().map(moves).sum()
+}
+
+pub fn turns_so_far(tasks: usize) -> u64 {
+    let turns = |task: &Task| task.turns.load(Relaxed);
+    OF_TASKS[..tasks].iter().map(turns).sum()
+}
+
+/// How many turns began less than 10 us from one on another CPU, since `on`. Only with `Sharing::COUNTS_TIMES`.
+pub fn together_so_far() -> u64 {
+    all_cpus(|own| &own.together)
 }
 
 /// Whether this CPU halts for want of work.

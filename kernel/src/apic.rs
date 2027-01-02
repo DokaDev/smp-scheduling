@@ -21,6 +21,8 @@ use crate::{run, tasks, wake};
 pub const TIMER: u64 = 0x40;
 const CALL: u64 = 0x41;
 const MESSAGE: u64 = 0x42;
+/// Free for a handler of the measurements.
+pub const MEASURED: u64 = 0x43;
 const SPURIOUS: u64 = 0xff;
 const OLD: u8 = 0x20;
 
@@ -483,7 +485,7 @@ pub fn note_state() {
 }
 
 /// Without it no other interrupt of the same or a lower class comes.
-fn end_of_interrupt() {
+pub fn end_of_interrupt() {
     // SAFETY: called once in each interrupt that the controller marks as being in service.
     unsafe { write(END_OF_INTERRUPT, 0) };
 }
@@ -527,8 +529,13 @@ pub fn send_message(cpu: usize) {
     send_one(cpu, MESSAGE);
 }
 
-/// Both vectors count for the same limit.
-fn send_one(cpu: usize, vector: u64) {
+/// By a handler that is not in here.
+pub fn count_received() {
+    add(&cpu::this().received, 1);
+}
+
+/// All vectors count for the same limit. Interrupts are off.
+pub fn send_one(cpu: usize, vector: u64) {
     let sent = &cpu::this().sent;
     let count = sent.load(Relaxed) + 1;
     sent.store(count, Relaxed);

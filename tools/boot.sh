@@ -7,6 +7,11 @@
 #     stacks          the same tries and some more with the other ways to keep two CPUs off one stack
 #     queues          the same with a queue for each CPU
 #     sleeping        the tries with locks and counts for which a task sleeps
+#     measure-pairs   no try: what one switch, wakeup, message or move of a task costs
+#     measure-shares  no try: when the lock of the queue is the limit, uneven work, and the time that each task gets
+#     measure-locks-a no try: a lock, and those that wait sleep or loop. 32 tasks with work outside it too
+#     measure-locks-b the same with nothing outside it, and with fewer tasks
+#     measure-fewer   no try: for fewer real CPUs than the machine has, with longer blocks
 #     paths           prints which instructions a switch and a wakeup run, for tools/instructions.py
 #     page-fault      the last CPU ends in the report of a page fault
 #     overflow        the stack of the last CPU runs over its end: a double fault, and the report names the stack

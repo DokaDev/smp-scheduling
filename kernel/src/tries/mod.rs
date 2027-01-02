@@ -5,7 +5,7 @@ mod interrupts;
 mod meeting;
 mod paths;
 mod registers;
-mod sleeping;
+pub mod sleeping;
 mod steps;
 mod wakeups;
 mod ways;

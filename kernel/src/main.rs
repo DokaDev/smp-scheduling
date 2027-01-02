@@ -11,6 +11,7 @@ mod clocks;
 mod cpu;
 mod exceptions;
 mod known;
+mod measure;
 mod memory;
 mod report;
 mod run;
@@ -72,9 +73,12 @@ extern "C" fn main(info: *const BootInfo) -> ! {
     good &= apic::do_messages_come();
     // With KVM nothing is tried on CPUs that are not what they should be.
     if !cfg!(feature = "wake") && (good || cpu::is_emulated()) {
-        good &= tries::all();
+        good &= measure::all().unwrap_or_else(tries::all);
     }
-    good &= wake::nobody_came_late(&woken);
+    if !wake::nobody_came_late(&woken) {
+        println!("CAME_LATE a CPU that was not waited for any more NOT_EXPECTED");
+        good = false;
+    }
     // With KVM a clock can be ahead after a halt, see `clocks`. So that is printed only.
     println!(
         "APART before_ns={} after_ns={}",
@@ -83,16 +87,22 @@ extern "C" fn main(info: *const BootInfo) -> ! {
     );
     good &= apic::are_rates_right();
     let timers = apic::timers();
+    // Each comes once at most for each time that it was set.
+    let are_timers_good = timers.came <= timers.set;
+    good &= are_timers_good;
     println!(
-        "TIMERS {} before_their_time={} set={} late_on_average_ns={} turns_given_more={}",
+        "TIMERS {} before_their_time={} set={} late_on_average_ns={} turns_given_more={} {}",
         timers.came,
         timers.early,
         timers.set,
         apic::to_ns(timers.late) / timers.in_time.max(1),
-        tasks::turns_given_more()
+        tasks::turns_given_more(),
+        if are_timers_good {
+            "ok"
+        } else {
+            "NOT_EXPECTED"
+        }
     );
-    // Each comes once at most for each time that it was set.
-    good &= timers.came <= timers.set;
     println!(
         "KERNEL_END good={good} messages={} most_timers_of_a_cpu={} most_times_passed_in_a_row={} \
          interrupts_nobody_asked_for={}",

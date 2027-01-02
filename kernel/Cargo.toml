@@ -19,6 +19,12 @@ wake = []
 stacks = []
 queues = []
 sleeping = []
+# No try: times. What each of them measures is in src/measure.
+measure-pairs = []
+measure-shares = []
+measure-locks-a = []
+measure-locks-b = []
+measure-fewer = []
 # No try: the instructions of a switch and of a wakeup, for tools/instructions.py.
 paths = []
 # Each is a run that ends in the kernel's own report.
