@@ -397,7 +397,8 @@ def print_step(boots):
         values = sorted({values["ns"] for row in looks for values in row.rounds.get(log, {}).values() if "ns" in values})
         steps += [after - before for before, after in itertools.pairwise(values)]
     if steps:
-        print(f"Smallest difference between two looks at the clock in one boot, ns: {short(min(steps))}")
+        print("Step of the clock, the smallest difference between two values of empty and hundred in one boot, ns: "
+              f"{short(min(steps))}")
 
 
 def print_slowest(boots):

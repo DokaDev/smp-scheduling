@@ -338,7 +338,7 @@ def main():
     text, status = join(boots_of("example", [[f"ROW CONTROL what={what} | round={which} ns={values[number]} expected=20"
                                               for which, values in enumerate(boot, 1)
                                               for number, what in enumerate(("empty", "hundred"))] for boot in looks]))
-    check("the step of the clock", status == 0 and "two looks at the clock in one boot, ns: 10\n" in text, text)
+    check("the step of the clock", status == 0 and "\nStep of the clock, the smallest difference between two values of empty and hundred in one boot, ns: 10\n" in text, text)
 
     # One queue against own queues: 0.5 and 0.89 of it, then 0.9 and 1. The second name is not asked.
     def limit_of(way, cpus, chance, parts):
